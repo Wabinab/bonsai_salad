@@ -1,0 +1,5 @@
+# Rebuild only app.py/entrypoint.sh on top of the already-pushed image (no 6GB rebuild).
+# docker buildx create --use     # once: a docker-container builder, so the base layers can stay in the registry
+# docker buildx build -f Dockerfile.patch --push -t ghcr.io/wabinab/oxr-cuda-v2:v2 .
+FROM ghcr.io/wabinab/oxr-cuda-v2:latest
+COPY --chmod=755 app.py entrypoint.sh /opt/crisp/
