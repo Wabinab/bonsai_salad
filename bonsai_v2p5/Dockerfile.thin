@@ -1,0 +1,35 @@
+# syntax=docker/dockerfile:1
+# THIN OVERLAY = the product. Adds the calibrated KV-bias file on top of your
+# already-pushed serving image. This is the image you bake into the Salad profile.
+# The overlay adds only the bias file (a few MB), nothing else.
+#
+# Full flow (Salad-safe, no data created on Salad is needed):
+#   1) Produce the bias ONCE on any NVIDIA GPU machine (your PC, a friend's,
+#      or a $0.5/hr RunPod/Vast rental). See Dockerfile.bias:
+#        docker buildx build -f Dockerfile.bias --build-arg ... \
+#          -t ghcr.io/wabinab/bonsai25:bias-ptq1-mtp-v0.1 --load .
+#        cd /some/folder && docker run --rm --gpus all -v $(pwd):/out \
+#          ghcr.io/wabinab/bonsai25:bias-ptq1-mtp-v0.1
+#      -> "-v $(pwd):/out" bind-mounts THAT folder into the container as /out,
+#         and the container copies the finished bias GGUF into it. So the file
+#         appears in the folder you ran the command from, on that machine.
+#   2) Commit the bias GGUF to this GitHub repo, KEEPING ITS ORIGINAL FILENAME
+#      (the server looks for <Model>-kv-bias.gguf next to the weights, in /models/):
+#        git add Ternary-Bonsai-2.5-27B-PTQ1_0-mtp-kv-bias.gguf
+#        git commit -m "kv bias for PTQ1_0-mtp" && git push
+#   3) Build + push this overlay; Salad pulls it:
+#        docker buildx build --platform linux/amd64 -f Dockerfile.thin \
+#          --build-arg BASE=ghcr.io/wabinab/bonsai25:salad-ptq1-mtp-v0.1 \
+#          --build-arg BIAS_FILE=Ternary-Bonsai-2.5-27B-PTQ1_0-mtp-kv-bias.gguf \
+#          -t ghcr.io/wabinab/bonsai25:salad-ptq1-mtp-v0.1-biased --push .
+#
+# Re-run steps 1-3 ONLY when you switch model file (VARG) — the bias is
+# model-specific and the loader refuses a mismatched one by design.
+#
+# NOTE: the bias is a QUALITY fix for the Q4_0 K-cache. It changes nothing about
+# VRAM. BONSAI_KV4=1 alone is what makes ctx 262144 fit; shipping without the
+# bias is fine (slightly lower 4-bit-cache quality).
+ARG BASE=NOT_SET
+FROM ${BASE}
+ARG BIAS_FILE=Ternary-Bonsai-2.5-27B-PTQ1_0-mtp-kv-bias.gguf
+COPY ${BIAS_FILE} /models/

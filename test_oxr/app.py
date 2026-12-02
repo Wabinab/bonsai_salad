@@ -37,13 +37,20 @@ def to_batch(pages):
         "scores": [[r["score"] for r in p] for p in pages]}}
 
 
-def ocr_page(img, tmp, fmt="markdown"):
+def doc_opts(max_tokens):
+    o = json.loads(OPTS) if OPTS else {}
+    if max_tokens:
+        o["max_new_tokens"] = max_tokens
+    return ["--oxr-doc-options", json.dumps(o)] if o else []
+
+
+def ocr_page(img, tmp, fmt="markdown", max_tokens=None):
     regions = json.loads(run(["-m", LAY, "--layout", img, "--json", "--gpu-backend", "cpu"])
                          .strip().splitlines()[-1])["regions"]
     lj = f"{tmp}/layout.json"
     Path(lj).write_text(json.dumps(to_batch([regions])))
     out = run(["-m", REC, "--oxr-document", img, "--oxr-layout", lj, "--oxr-doc-format", fmt,
-               "-t", THREADS, *GPU, *(["--oxr-doc-options", OPTS] if OPTS else [])])
+               "-t", THREADS, *GPU, *doc_opts(max_tokens)])
     if fmt == "markdown":
         return out
     try:
@@ -67,14 +74,14 @@ def debug():  # open in a browser to see what the container actually has
 
 
 @app.post("/ocr")
-def ocr(files: list[UploadFile], fmt: str = "markdown", raw: bool = False):
+def ocr(files: list[UploadFile], fmt: str = "markdown", raw: bool = False, max_tokens: int | None = None):
     out = []
     with lock, tempfile.TemporaryDirectory() as tmp:
         for i, f in enumerate(files):
             img = f"{tmp}/{i:04d}{Path(f.filename or '').suffix or '.png'}"
             Path(img).write_bytes(f.file.read())
             t0 = time.time()
-            r = ocr_page(img, tmp, fmt)
+            r = ocr_page(img, tmp, fmt, max_tokens)
             out.append({"page": i, "markdown" if fmt == "markdown" else "result": r,
                         "seconds": round(time.time() - t0, 1)})
     if raw:  # plain text, pages joined by a blank line

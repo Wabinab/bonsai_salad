@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+# KV-bias FACTORY — a thin overlay on YOUR serving image. No compiling at all:
+# it reuses the llama-server + llama-kv-mean-center binaries, the Bonsai-demo
+# scripts, and the baked model file already inside the serving image, so this
+# build takes seconds and the pipeline mirrors Dockerfile.thin.
+#
+# Build (seconds):
+#   docker buildx build --platform linux/amd64 -f Dockerfile.bias \
+#     --build-arg BASE=ghcr.io/wabinab/bonsai25:modal-ptq1-mtp-v0.1 \
+#     -t ghcr.io/wabinab/bonsai25:bias-ptq1-mtp-v0.1 --push .
+#
+# Run ONCE on any NVIDIA GPU box (same arch family as BASE — the binaries were
+# compiled for the BASE image's CUDA_ARCHS, e.g. "80;86;89;90;120" covers A100):
+#   cd /tmp/bias && docker run --rm --gpus all -v $(pwd):/out ghcr.io/wabinab/bonsai25:bias-ptq1-mtp-v0.1
+#   # recommended: calibrate on YOUR real workload text
+#   docker run --rm --gpus all -v $(pwd):/out -v $(pwd)/corpus.txt:/corpus.txt \
+#     ghcr.io/wabinab/bonsai25:bias-ptq1-mtp-v0.1 /corpus.txt
+#   # ephemeral host (Salad one-off job): add
+#   #   -e BIAS_UPLOAD_URL=https://tmpfiles.org/api/v1/upload -e BIAS_UPLOAD_MODE=multipart
+#   # grab the download URL from the logs, then stop the deployment.
+#
+# Requirements: BASE must be one of the serving images built by the main
+# Dockerfile (it needs llama-kv-mean-center, which that build produces via
+# --target llama-server llama-kv-mean-center, plus BONSAI_GGUF).
+# CPU-only fallback: -e BONSAI_NGL=0 (a CUDA-only build may refuse; prefer a GPU).
+# The bias is model-specific: rebuild this factory from the matching BASE when
+# VARG changes, and rebake Dockerfile.thin with the new bias file.
+ARG BASE=NOT_SET
+FROM ${BASE}
+COPY bias-entrypoint.sh /bias-entrypoint.sh
+RUN chmod +x /bias-entrypoint.sh
+ENTRYPOINT ["/bias-entrypoint.sh"]
