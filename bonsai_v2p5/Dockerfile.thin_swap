@@ -1,0 +1,44 @@
+# syntax=docker/dockerfile:1
+# Dockerfile.thin_swap — ONE-LAYER app overlay on an already-pushed serving
+# image. This is how the resumable-stream app (README section 9) reaches
+# images that were pushed BEFORE the fix, WITHOUT any rebuild: the base is
+# pulled from GHCR as-is, only /app/app.py is replaced, entrypoint.sh and the
+# ENTRYPOINT are untouched. Builds in seconds on ANY machine with docker
+# buildx — no GPU, no compiler, no rented Verda box.
+#
+#   docker buildx build --platform linux/amd64 -f Dockerfile.thin_swap \
+#     --build-arg BASE=ghcr.io/wabinab/bonsai25:modal-ptq1-mtp-v0.1 \
+#     --target swap-modal \
+#     -t ghcr.io/wabinab/bonsai25:modal-ptq1-mtp-v0.1 --push .
+#
+# thin_swap_and_push.sh wraps exactly this (it never logs in).
+#
+# Three leaf targets:
+#   swap-modal : copies app_modal.py in as /app/app.py — the MODAL-ONLY variant
+#                (one connection per generation, no 110 s rotate, bind gated on
+#                llama /health), and pins env BONSAI_PLATFORM=modal so the
+#                policy is correct even when the base image predates that ENV.
+#   swap-salad : copies the plain app.py in (salad keeps the rotate-every-110 s
+#                policy) and pins BONSAI_PLATFORM=salad.
+#   default (no --target) : plain swap of app.py — inherits the base image's
+#                env as-is (app.py then defaults to the salad policy).
+#
+# Deploy-time env still overrides every knob. app_modal.py itself already
+# defaults to the modal policy, so PIN=0 still lands a modal-correct image.
+#
+# Stack order with the bias overlay (Dockerfile.thin) is free: swap on top of a
+# biased tag, or bias on top of a swapped tag — both compose.
+#
+ARG BASE=NOT_SET
+
+FROM ${BASE} AS swap-salad
+COPY app.py /app/app.py
+ENV BONSAI_PLATFORM=salad
+
+FROM ${BASE} AS swap-modal
+COPY app_modal.py /app/app.py
+ENV BONSAI_PLATFORM=modal
+
+# Default leaf: plain swap of app.py, keeps whatever env the base image carries.
+FROM ${BASE}
+COPY app.py /app/app.py

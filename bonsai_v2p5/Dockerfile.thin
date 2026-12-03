@@ -20,7 +20,7 @@
 #   3) Build + push this overlay; Salad pulls it:
 #        docker buildx build --platform linux/amd64 -f Dockerfile.thin \
 #          --build-arg BASE=ghcr.io/wabinab/bonsai25:salad-ptq1-mtp-v0.1 \
-#          --build-arg BIAS_FILE=Ternary-Bonsai-2.5-27B-PTQ1_0-mtp-kv-bias.gguf \
+#          --build-arg BIAS_FILE=bonsai-2.5-PTQ1_0-mtp-kv-bias.gguf \
 #          -t ghcr.io/wabinab/bonsai25:salad-ptq1-mtp-v0.1-biased --push .
 #
 # Re-run steps 1-3 ONLY when you switch model file (VARG) — the bias is

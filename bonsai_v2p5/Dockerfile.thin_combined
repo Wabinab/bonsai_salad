@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+# Docker.thin_combined — app overlay + calibrated KV-bias file.
+#
+# Targets:
+#   swap-modal : app_modal.py + BONSAI_PLATFORM=modal
+#   swap-salad : app.py + BONSAI_PLATFORM=salad
+#   default    : app.py + inherits the base image's environment
+#
+# The bias file must exist in the build context and retain the filename
+# expected by the model loader.
+
+ARG BASE=NOT_SET
+ARG BIAS_FILE=Ternary-Bonsai-2.5-27B-PTQ1_0-mtp-kv-bias.gguf
+
+FROM ${BASE} AS swap-salad
+ARG BIAS_FILE
+COPY app.py /app/app.py
+COPY ${BIAS_FILE} /models/
+ENV BONSAI_PLATFORM=salad
+
+FROM ${BASE} AS swap-modal
+ARG BIAS_FILE
+COPY app_modal.py /app/app.py
+COPY ${BIAS_FILE} /models/
+ENV BONSAI_PLATFORM=modal
+
+FROM ${BASE} AS default
+ARG BIAS_FILE
+COPY app.py /app/app.py
+COPY ${BIAS_FILE} /models/
