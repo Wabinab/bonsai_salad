@@ -29,7 +29,7 @@ BIAS_FILE="${BIAS_FILE:-Ternary-Bonsai-2.5-27B-PTQ1_0-mtp-kv-bias.gguf}"
 TAG_SUFFIX="${TAG_SUFFIX:-}"
 LOCAL="${LOCAL:-0}"
 PLATFORM="linux/amd64"
-DOCKERFILE="Docker.thin_combined"
+DOCKERFILE="Dockerfile.thin_combined"
 
 payload_for() {
   case "$1" in
