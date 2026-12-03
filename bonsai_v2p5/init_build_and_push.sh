@@ -103,7 +103,8 @@ build_one() {  # $1 target name, $2 archs, $3 tag suffix ("" or "-kernels")
     # in-testing "+kernels" combo per mtp-cuda.json testing_build.
     # UNRELEASED — may move/break. Toolkit pinned at 12.8.0 (covers sm_80..sm_120).
     args+=(
-      --build-arg "CUDA_VERSION=12.8.0"
+      --build-arg "CUDA_VERSION=12.8.1"
+      --build-arg "UBUNTU=24.04"
       --build-arg "REF=${KERNELS_REF}"
       --build-arg "CMAKE_EXTRA=-DGGML_CUDA_CCCL_VERSION=v3.4.3"
       --build-arg "TEST_KERNELS=1"
