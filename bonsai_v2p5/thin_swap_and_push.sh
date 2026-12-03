@@ -42,8 +42,8 @@ payload_for() {  # $1 = target name -> the app file swapped into /app/app.py
   esac
 }
 
-if [ ! -f Dockerfile.thin_swap ]; then
-  echo "ERROR: ./Dockerfile.thin_swap not found next to this script." >&2
+if [ ! -f Dockerfile.thin_combined ]; then
+  echo "ERROR: ./Dockerfile.thin_combined not found next to this script." >&2
   echo "       Run this from the bonsai25 project folder." >&2
   exit 1
 fi
@@ -79,7 +79,7 @@ swap_one() {  # $1 = target name
   if [ "${PIN}" = "1" ]; then target_args=( --target "swap-${t}" ); fi
   mode="--push"; [ "${LOCAL}" = "1" ] && mode="--load"
   echo "==> [${t}] building + ${mode#--}ing ${tag}  (${p} overlay$( [ "${PIN}" = "1" ] && printf ', BONSAI_PLATFORM=%s' "${t}"))"
-  docker buildx build --platform "${PLATFORM}" -f Dockerfile.thin_swap \
+  docker buildx build --platform "${PLATFORM}" -f Dockerfile.thin_combined \
     --build-arg "BASE=${base}" \
     ${target_args[@]+"${target_args[@]}"} \
     --provenance=false --sbom=false \
