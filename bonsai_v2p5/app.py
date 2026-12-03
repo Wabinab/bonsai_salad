@@ -5,7 +5,7 @@ multiple parts. . The solution is therefore to capture all stats 'after the end 
 rather than only 'pick the last tag'. 
 """
 
-import asyncio, base64, difflib, glob, json, os, signal, subprocess, re, time, uuid
+import asyncio, base64, difflib, glob, json, os, signal, subprocess, re, time, traceback, uuid
 import httpx
 # from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from fastapi import FastAPI, Header, HTTPException
@@ -292,6 +292,7 @@ async def _gen_worker(g, agen):
     why = 'CANCELLED'; await _gen_finish(g, 'cancelled'); raise
   except Exception as e:
     why = f'ERROR {e!r}'; await _gen_finish(g, 'generation failed')
+    print(traceback.format_exc(), flush=True)   # the one-line repr above hides WHERE it died
   finally:
     ACTIVE -= 1
     if not g.done: g.done = True; g.done_at = time.monotonic()
@@ -735,7 +736,11 @@ async def chat(request: dict, x_session_id: Optional[str] = Header(default='defa
           async def run_one(tc):
             try: content = await asyncio.to_thread(run_rust_binary, json.dumps(tc))
             except RuntimeError as e: content = json.dumps({"error": str(e)})
-            return {"role": "tool", "tool_call_id": tc["id"], "content": compact_context(content, tc['name'])}
+            try: compacted = compact_context(content, tc['name'])   # [TOOLSHAPE] never kill a generation over compaction
+            except Exception as e:
+              print(f"[tool] compaction failed for {tc['name']}: {e!r} — passing raw content", flush=True)
+              compacted = content
+            return {"role": "tool", "tool_call_id": tc["id"], "content": compacted}
 
           if valid_tcs:
             results = await asyncio.gather(*[run_one(tc) for _, tc in valid_tcs])
@@ -799,6 +804,12 @@ def compact_context(json_str: str, tool_type: str) -> str:
 
   if tool_type == "web_search":
     results = json.loads(json_str)  # Vec<SearchResOl>
+    # [TOOLSHAPE] the binary can return an error object (exit 0), a bare string or
+    # a list of strings; item.get on any of those raised 'str' has no attribute 'get'.
+    # Anything that is not a non-empty list of dicts is passed through untouched.
+    if not (isinstance(results, list) and results and all(isinstance(r, dict) for r in results)):
+      print(f'[tool] web_search: unexpected result shape ({type(results).__name__}) — passing through raw', flush=True)
+      return json_str
     compacted = []
     for i, item in enumerate(results):
       cdata = engine.compress(text=item.get('content', ''))
@@ -818,6 +829,9 @@ def compact_context(json_str: str, tool_type: str) -> str:
 
   elif tool_type == "web_fetch":
     results = json.loads(json_str)  # Vec<FetchRetVal>
+    if not (isinstance(results, list) and results and all(isinstance(r, dict) for r in results)):   # [TOOLSHAPE]
+      print(f'[tool] web_fetch: unexpected result shape ({type(results).__name__}) — passing through raw', flush=True)
+      return json_str
     compacted = []
     for i, item in enumerate(results):
       cdata = engine.compress(text=item.get('content', ''))
