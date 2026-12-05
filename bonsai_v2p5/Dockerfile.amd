@@ -1,0 +1,80 @@
+# syntax=docker/dockerfile:1
+ARG UBUNTU=26.04
+
+# ---------- stage 1: compile ----------
+FROM ubuntu:${UBUNTU} AS build
+ARG REPO
+ARG REF
+ARG JOBS=8
+ARG GPU_TARGETS="gfx1100;gfx1101;gfx1200;gfx1201"
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git cmake build-essential ca-certificates libssl-dev libcurl4-openssl-dev \
+    rocm-dev libhipblas-dev librocblas-dev \
+ && rm -rf /var/lib/apt/lists/*
+RUN test -n "$REPO" && test -n "$REF" \
+ && git clone "$REPO" /src && git -C /src checkout "$REF"
+WORKDIR /src
+RUN rm -rf build tools/ui/dist
+RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+    cmake -B build -DGGML_HIP=ON -DGGML_NATIVE=OFF -DCMAKE_BUILD_TYPE=Release \
+      -DGPU_TARGETS="${GPU_TARGETS}" \
+      -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_WEBUI=OFF \
+ && cmake --build build --config Release -j${JOBS} \
+      --target llama-server llama-kv-mean-center
+# Packages owning every shared lib the binaries link: exactly what stage 2 must install.
+RUN LD_LIBRARY_PATH=/src/build/bin ldd build/bin/llama-server build/bin/*.so* \
+    | awk '/=> \//{print $3}' | sort -u | xargs -n1 realpath \
+    | xargs dpkg -S 2>/dev/null | cut -d: -f1 | sort -u > /runtime-pkgs.txt
+RUN git clone --depth 1 https://github.com/PrismML-Eng/Bonsai-demo.git /demo && rm -rf /demo/.git
+
+# ---------- stage 2: runtime ----------
+FROM ubuntu:${UBUNTU}
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv curl ca-certificates libgomp1 libcurl4t64 libssl3t64 \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
+ && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
+ && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
+    fastapi uvicorn openai httpx requests claw-compactor cryptography
+
+# ---- model layer (unchanged; stays above anything that varies per REF) ----
+ARG VARG=Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf
+RUN set -eux; \
+    case "$VARG" in \
+      Ternary-Bonsai-2.5-27B-PTQ1_0.gguf|Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf|Ternary-Bonsai-2.5-27B-PQ2_0.gguf|Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf) ;; \
+      *) echo "UNKNOWN VARG: $VARG" >&2; exit 1 ;; \
+    esac; \
+    mkdir -p /models; \
+    curl -fL --retry 5 --retry-delay 5 -o "/models/$VARG" \
+      "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/$VARG"
+
+ARG WITH_MMPROJ=0
+RUN if [ "$WITH_MMPROJ" = "1" ]; then \
+      curl -fL --retry 5 --retry-delay 5 -o /models/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf \
+        "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf"; \
+    fi
+
+# ROCm runtime libs: only what the binary links (list from stage 1). After the model so the model layer stays cached.
+COPY --from=build /runtime-pkgs.txt /tmp/runtime-pkgs.txt
+RUN apt-get update && xargs -a /tmp/runtime-pkgs.txt apt-get install -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/* /tmp/runtime-pkgs.txt
+
+ENV BONSAI_GGUF=/models/${VARG}
+ENV LD_LIBRARY_PATH=/opt/llama/bin PATH=/venv/bin:$PATH \
+    BONSAI_FAMILY=bonsai25 BONSAI_MODEL=27B \
+    BONSAI_KV4=1 BONSAI_CTX=262144 BONSAI_NGL=999 BONSAI_HOST=127.0.0.1 \
+    PORT=8081 UVICORN_HOST=:: \
+    BONSAI_MMPROJ=/models/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf
+
+COPY --from=build /src/build/bin/ /opt/llama/bin/
+COPY --from=build /demo /opt/Bonsai-demo
+RUN mkdir -p /opt/Bonsai-demo/bin && ln -s /opt/llama/bin /opt/Bonsai-demo/bin/rocm \
+ && chmod +x /opt/Bonsai-demo/scripts/*.sh
+RUN if ldd /opt/llama/bin/llama-server | grep 'not found'; then echo MISSING LIBS; exit 1; fi
+
+WORKDIR /app
+COPY entrypoint.sh app.py /app/
+RUN chmod +x /app/entrypoint.sh
+ENTRYPOINT ["/app/entrypoint.sh"]
