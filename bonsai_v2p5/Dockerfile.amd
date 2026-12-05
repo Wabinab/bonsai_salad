@@ -1,15 +1,14 @@
 # syntax=docker/dockerfile:1
-ARG UBUNTU=26.04
+ARG ROCM_TAG=7.2.4-complete         # verify this tag exists; 7.2 is what you tested
 
-# ---------- stage 1: compile ----------
-FROM ubuntu:${UBUNTU} AS build
+# ---------- stage 1: compile on AMD's ROCm image ----------
+FROM rocm/dev-ubuntu-24.04:${ROCM_TAG} AS build
 ARG REPO
 ARG REF
 ARG JOBS=8
 ARG GPU_TARGETS="gfx1100;gfx1101;gfx1200;gfx1201"
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git cmake build-essential ca-certificates libssl-dev libcurl4-openssl-dev \
-    rocm-dev libhipblas-dev librocblas-dev \
  && rm -rf /var/lib/apt/lists/*
 RUN test -n "$REPO" && test -n "$REF" \
  && git clone "$REPO" /src && git -C /src checkout "$REF"
@@ -21,14 +20,25 @@ RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
       -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_WEBUI=OFF \
  && cmake --build build --config Release -j${JOBS} \
       --target llama-server llama-kv-mean-center
-# Packages owning every shared lib the binaries link: exactly what stage 2 must install.
-RUN LD_LIBRARY_PATH=/src/build/bin ldd build/bin/llama-server build/bin/*.so* \
-    | awk '/=> \//{print $3}' | sort -u | xargs -n1 realpath \
-    | xargs dpkg -S 2>/dev/null | cut -d: -f1 | sort -u > /runtime-pkgs.txt
+# Split what the binaries link: AMD libs under /opt/rocm get copied, everything else becomes an apt package list.
+RUN set -eux; \
+    export LD_LIBRARY_PATH=/src/build/bin:/opt/rocm/lib; \
+    ldd build/bin/llama-server build/bin/*.so* /opt/rocm/bin/rocminfo 2>/dev/null \
+      | awk '/=> \//{print $3}' | sort -u > /libs.txt; \
+    mkdir -p /rocm-rt/lib /rocm-rt/bin; \
+    grep '^/opt/rocm' /libs.txt | xargs -I{} cp -L {} /rocm-rt/lib/; \
+    grep -v '^/opt/rocm' /libs.txt | xargs -n1 realpath | xargs dpkg -S 2>/dev/null \
+      | cut -d: -f1 | sort -u > /runtime-pkgs.txt; \
+    cp -a /opt/rocm/lib/rocblas /rocm-rt/lib/; \
+    if [ -d /opt/rocm/lib/hipblaslt ]; then cp -a /opt/rocm/lib/hipblaslt /rocm-rt/lib/; fi; \
+    cp /opt/rocm/bin/rocminfo /rocm-rt/bin/; \
+    find /rocm-rt/lib/rocblas /rocm-rt/lib/hipblaslt -type f -name '*gfx*' \
+      ! -name '*gfx1100*' ! -name '*gfx1101*' ! -name '*gfx1200*' ! -name '*gfx1201*' -delete 2>/dev/null || true; \
+    cat /runtime-pkgs.txt; du -sh /rocm-rt/lib/* | sort -h | tail
 RUN git clone --depth 1 https://github.com/PrismML-Eng/Bonsai-demo.git /demo && rm -rf /demo/.git
 
-# ---------- stage 2: runtime ----------
-FROM ubuntu:${UBUNTU}
+# ---------- stage 2: slim runtime ----------
+FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-venv curl ca-certificates libgomp1 libcurl4t64 libssl3t64 \
  && rm -rf /var/lib/apt/lists/*
@@ -39,7 +49,6 @@ RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/release
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
     fastapi uvicorn openai httpx requests claw-compactor cryptography
 
-# ---- model layer (unchanged; stays above anything that varies per REF) ----
 ARG VARG=Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf
 RUN set -eux; \
     case "$VARG" in \
@@ -56,16 +65,17 @@ RUN if [ "$WITH_MMPROJ" = "1" ]; then \
         "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/main/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf"; \
     fi
 
-# ROCm runtime libs: only what the binary links (list from stage 1). After the model so the model layer stays cached.
+# Distro libs the binary links (list from stage 1), then AMD's runtime libs and rocminfo.
 COPY --from=build /runtime-pkgs.txt /tmp/runtime-pkgs.txt
 RUN apt-get update && xargs -a /tmp/runtime-pkgs.txt apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/* /tmp/runtime-pkgs.txt
+COPY --from=build /rocm-rt/ /opt/rocm/
 
 ENV BONSAI_GGUF=/models/${VARG}
-ENV LD_LIBRARY_PATH=/opt/llama/bin PATH=/venv/bin:$PATH \
+ENV LD_LIBRARY_PATH=/opt/llama/bin:/opt/rocm/lib PATH=/venv/bin:/opt/rocm/bin:$PATH \
     BONSAI_FAMILY=bonsai25 BONSAI_MODEL=27B \
-    BONSAI_KV4=1 BONSAI_CTX=262144 BONSAI_NGL=999 BONSAI_HOST=127.0.0.1 \
-    PORT=8081 UVICORN_HOST=:: \
+    BONSAI_KV4=1 BONSAI_CTX=200000 BONSAI_NGL=999 BONSAI_HOST=127.0.0.1 \
+    BONSAI_MMPROJ_CPU=1 PORT=8081 UVICORN_HOST=:: \
     BONSAI_MMPROJ=/models/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf
 
 COPY --from=build /src/build/bin/ /opt/llama/bin/
