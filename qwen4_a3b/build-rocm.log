@@ -1,0 +1,119 @@
+#0 building with "default" instance using docker driver
+
+#1 [internal] load build definition from Dockerfile.rocm
+#1 transferring dockerfile: 4.46kB done
+#1 DONE 0.0s
+
+#2 resolve image config for docker-image://docker.io/docker/dockerfile:1
+#2 DONE 1.0s
+
+#3 docker-image://docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#3 resolve docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183 0.0s done
+#3 CACHED
+
+#4 [internal] load metadata for docker.io/library/ubuntu:24.04
+#4 ...
+
+#5 [internal] load metadata for docker.io/rocm/dev-ubuntu-24.04:7.2.4-complete
+#5 DONE 0.5s
+
+#4 [internal] load metadata for docker.io/library/ubuntu:24.04
+#4 DONE 0.5s
+
+#6 [internal] load .dockerignore
+#6 transferring context: 2B done
+#6 DONE 0.0s
+
+#7 [build 1/6] FROM docker.io/rocm/dev-ubuntu-24.04:7.2.4-complete@sha256:92f309c51b52cef8762867848f1529dee821624f23cd5df38455e819538f762f
+#7 resolve docker.io/rocm/dev-ubuntu-24.04:7.2.4-complete@sha256:92f309c51b52cef8762867848f1529dee821624f23cd5df38455e819538f762f 0.0s done
+#7 DONE 0.0s
+
+#8 [stage-1  1/15] FROM docker.io/library/ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+#8 resolve docker.io/library/ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 0.0s done
+#8 DONE 0.0s
+
+#9 [stage-1  2/15] RUN apt-get update && apt-get install -y --no-install-recommends     python3 python3-venv curl ca-certificates libgomp1 libcurl4t64 libssl3t64  && rm -rf /var/lib/apt/lists/*
+#9 CACHED
+
+#10 [stage-1  3/15] RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher  && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator  && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
+#10 CACHED
+
+#11 [stage-1  4/15] RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir     fastapi uvicorn openai httpx requests claw-compactor cryptography huggingface_hub
+#11 CACHED
+
+#12 [build 4/6] WORKDIR /src
+#12 CACHED
+
+#13 [build 3/6] RUN test -n "b13024" && git clone --depth 1 --branch "b13024" "https://github.com/ggml-org/llama.cpp" /src
+#13 CACHED
+
+#14 [build 2/6] RUN apt-get update && apt-get install -y --no-install-recommends     git cmake build-essential ca-certificates libssl-dev libcurl4-openssl-dev  && rm -rf /var/lib/apt/lists/*
+#14 CACHED
+
+#15 [build 5/6] RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)"     cmake -B build -DGGML_HIP=ON -DGGML_NATIVE=OFF -DCMAKE_BUILD_TYPE=Release       -DGPU_TARGETS="gfx1100"       -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_WEBUI=OFF  && cmake --build build --config Release -j8 --target llama-server
+#15 CACHED
+
+#16 [build 6/6] RUN set -eux;     export LD_LIBRARY_PATH=/src/build/bin:/opt/rocm/lib;     ldd build/bin/llama-server build/bin/*.so* /opt/rocm/bin/rocminfo 2>/dev/null       | awk '/=> \//{print $3}' | sort -u > /libs.txt;     mkdir -p /rocm-rt/lib /rocm-rt/bin;     grep '^/opt/rocm' /libs.txt | xargs -I{} cp -L {} /rocm-rt/lib/;     grep -v '^/opt/rocm' /libs.txt | xargs -n1 realpath | xargs dpkg -S 2>/dev/null       | cut -d: -f1 | sort -u > /runtime-pkgs.txt;     cp -a /opt/rocm/lib/rocblas /rocm-rt/lib/;     if [ -d /opt/rocm/lib/hipblaslt ]; then cp -a /opt/rocm/lib/hipblaslt /rocm-rt/lib/; fi;     cp /opt/rocm/bin/rocminfo /rocm-rt/bin/;     find /rocm-rt/lib/rocblas /rocm-rt/lib/hipblaslt -type f -name '*gfx*' ! -name '*gfx1100*' -delete 2>/dev/null || true;     cat /runtime-pkgs.txt; du -sh /rocm-rt/lib/* | sort -h | tail
+#16 CACHED
+
+#17 [internal] load build context
+#17 transferring context: 62B done
+#17 DONE 0.0s
+
+#18 [stage-1  5/15] RUN if [ -n "UD-IQ3_XXS" ]; then /venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-IQ3_XXS/*" --local-dir /models; fi
+#18 0.490 [90mHint: The `hf-cli` skill is not installed. Run `hf skills add -g` to teach your AI agents how to use the `hf` CLI.[0m
+#18 0.791 Fetching 2 files:   0%|          | 0/2 [00:00<?, ?it/s]Fetching 2 files:  50%|█████     | 1/2 [01:16<01:16, 76.77s/it]Fetching 2 files: 100%|██████████| 2/2 [01:40<00:00, 45.39s/it]Fetching 2 files: 100%|██████████| 2/2 [01:40<00:00, 50.10s/it]
+#18 101.0 [32m✓ Downloaded[0m
+#18 101.0   path: /models
+#18 DONE 101.1s
+
+#19 [stage-1  6/15] RUN if [ "0" = "1" ]; then /venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-BF16.gguf --local-dir /models; fi
+#19 DONE 0.2s
+
+#20 [stage-1  7/15] COPY --from=build /runtime-pkgs.txt /tmp/runtime-pkgs.txt
+#20 DONE 0.1s
+
+#21 [stage-1  8/15] RUN apt-get update && xargs -a /tmp/runtime-pkgs.txt apt-get install -y --no-install-recommends  && rm -rf /var/lib/apt/lists/* /tmp/runtime-pkgs.txt
+#21 0.369 Get:1 http://security.ubuntu.com/ubuntu noble-security InRelease [126 kB]
+#21 0.497 Err:1 http://security.ubuntu.com/ubuntu noble-security InRelease
+#21 0.497   At least one invalid signature was encountered.
+#21 0.566 Get:2 http://archive.ubuntu.com/ubuntu noble InRelease [256 kB]
+#21 0.729 Err:2 http://archive.ubuntu.com/ubuntu noble InRelease
+#21 0.729   At least one invalid signature was encountered.
+#21 0.741 Get:3 http://archive.ubuntu.com/ubuntu noble-updates InRelease [126 kB]
+#21 0.768 Err:3 http://archive.ubuntu.com/ubuntu noble-updates InRelease
+#21 0.768   At least one invalid signature was encountered.
+#21 0.784 Get:4 http://archive.ubuntu.com/ubuntu noble-backports InRelease [126 kB]
+#21 0.812 Err:4 http://archive.ubuntu.com/ubuntu noble-backports InRelease
+#21 0.812   At least one invalid signature was encountered.
+#21 0.816 Reading package lists...
+#21 0.821 W: GPG error: http://security.ubuntu.com/ubuntu noble-security InRelease: At least one invalid signature was encountered.
+#21 0.821 E: The repository 'http://security.ubuntu.com/ubuntu noble-security InRelease' is not signed.
+#21 0.821 W: GPG error: http://archive.ubuntu.com/ubuntu noble InRelease: At least one invalid signature was encountered.
+#21 0.821 E: The repository 'http://archive.ubuntu.com/ubuntu noble InRelease' is not signed.
+#21 0.821 W: GPG error: http://archive.ubuntu.com/ubuntu noble-updates InRelease: At least one invalid signature was encountered.
+#21 0.822 E: The repository 'http://archive.ubuntu.com/ubuntu noble-updates InRelease' is not signed.
+#21 0.822 W: GPG error: http://archive.ubuntu.com/ubuntu noble-backports InRelease: At least one invalid signature was encountered.
+#21 0.822 E: The repository 'http://archive.ubuntu.com/ubuntu noble-backports InRelease' is not signed.
+#21 ERROR: process "/bin/sh -c apt-get update && xargs -a /tmp/runtime-pkgs.txt apt-get install -y --no-install-recommends  && rm -rf /var/lib/apt/lists/* /tmp/runtime-pkgs.txt" did not complete successfully: exit code: 100
+------
+ > [stage-1  8/15] RUN apt-get update && xargs -a /tmp/runtime-pkgs.txt apt-get install -y --no-install-recommends  && rm -rf /var/lib/apt/lists/* /tmp/runtime-pkgs.txt:
+0.812   At least one invalid signature was encountered.
+0.816 Reading package lists...
+0.821 W: GPG error: http://security.ubuntu.com/ubuntu noble-security InRelease: At least one invalid signature was encountered.
+0.821 E: The repository 'http://security.ubuntu.com/ubuntu noble-security InRelease' is not signed.
+0.821 W: GPG error: http://archive.ubuntu.com/ubuntu noble InRelease: At least one invalid signature was encountered.
+0.821 E: The repository 'http://archive.ubuntu.com/ubuntu noble InRelease' is not signed.
+0.821 W: GPG error: http://archive.ubuntu.com/ubuntu noble-updates InRelease: At least one invalid signature was encountered.
+0.822 E: The repository 'http://archive.ubuntu.com/ubuntu noble-updates InRelease' is not signed.
+0.822 W: GPG error: http://archive.ubuntu.com/ubuntu noble-backports InRelease: At least one invalid signature was encountered.
+0.822 E: The repository 'http://archive.ubuntu.com/ubuntu noble-backports InRelease' is not signed.
+------
+Dockerfile.rocm:62
+--------------------
+  61 |     COPY --from=build /runtime-pkgs.txt /tmp/runtime-pkgs.txt
+  62 | >>> RUN apt-get update && xargs -a /tmp/runtime-pkgs.txt apt-get install -y --no-install-recommends \
+  63 | >>>  && rm -rf /var/lib/apt/lists/* /tmp/runtime-pkgs.txt
+  64 |     COPY --from=build /rocm-rt/ /opt/rocm/
+--------------------
+ERROR: failed to build: failed to solve: process "/bin/sh -c apt-get update && xargs -a /tmp/runtime-pkgs.txt apt-get install -y --no-install-recommends  && rm -rf /var/lib/apt/lists/* /tmp/runtime-pkgs.txt" did not complete successfully: exit code: 100
