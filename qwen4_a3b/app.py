@@ -555,7 +555,7 @@ async def chat(request: dict, x_session_id: Optional[str] = Header(default='defa
     messages = payload.pop("messages", [])
     if not isinstance(messages, list): raise HTTPException(400, "plaintext must be JSON with 'messages' array.")
     reasoning_effort = payload.pop("reasoning_effort", "xhigh")  # default xhigh
-    if reasoning_effort not in REASONING_EFFORTS: reasoning_effort = "xhigh"
+    if reasoning_effort not in REASONING_EFFORTS: reasoning_effort = "high"
 
     # Artifacts: popped BEFORE params is built, so they never leak into sampling params.
     raw_artifacts = payload.pop("artifacts", None) or {}
