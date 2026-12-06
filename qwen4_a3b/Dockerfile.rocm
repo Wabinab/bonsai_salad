@@ -1,0 +1,84 @@
+# syntax=docker/dockerfile:1
+# Qwen4-35B-A3B (Unsloth UD GGUF) on MAINLINE llama.cpp, ROCm/HIP, gfx1100 only (7900 XT / XTX).
+#   docker build --build-arg REF=b12xxx --build-arg QUANT=UD-IQ4_XS -t ghcr.io/wabinab/qwen4:rocm-iq4xs .
+# REF = release TAG (b####) at or after ggml-org/llama.cpp#33626.
+# Salad runs AMD containers in WSL2 (/dev/dxg only): HIP is the only backend with a real path there.
+# Salad limit: 35 GB COMPRESSED. IQ4_XS (32.0 GB) + ROCm runtime is borderline: measure, else BAKE_ENGRAM=0.
+# Verify this tag exists; Salad lists 7.1, 7.2, latest as tested (7.0 and older fail enumeration).
+ARG ROCM_TAG=7.2.4-complete
+
+# ---------- stage 1: compile on AMD's ROCm image ----------
+FROM rocm/dev-ubuntu-24.04:${ROCM_TAG} AS build
+ARG REPO=https://github.com/ggml-org/llama.cpp
+ARG REF
+ARG JOBS=8
+ARG GPU_TARGETS="gfx1100"
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git cmake build-essential ca-certificates libssl-dev libcurl4-openssl-dev \
+ && rm -rf /var/lib/apt/lists/*
+RUN test -n "$REF" && git clone --depth 1 --branch "$REF" "$REPO" /src
+WORKDIR /src
+RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+    cmake -B build -DGGML_HIP=ON -DGGML_NATIVE=OFF -DCMAKE_BUILD_TYPE=Release \
+      -DGPU_TARGETS="${GPU_TARGETS}" \
+      -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_WEBUI=OFF \
+ && cmake --build build --config Release -j${JOBS} --target llama-server
+# Split what the binary links: AMD libs under /opt/rocm get copied, everything else becomes an apt package list.
+RUN set -eux; \
+    export LD_LIBRARY_PATH=/src/build/bin:/opt/rocm/lib; \
+    ldd build/bin/llama-server build/bin/*.so* /opt/rocm/bin/rocminfo 2>/dev/null \
+      | awk '/=> \//{print $3}' | sort -u > /libs.txt; \
+    mkdir -p /rocm-rt/lib /rocm-rt/bin; \
+    grep '^/opt/rocm' /libs.txt | xargs -I{} cp -L {} /rocm-rt/lib/; \
+    grep -v '^/opt/rocm' /libs.txt | xargs -n1 realpath | xargs dpkg -S 2>/dev/null \
+      | cut -d: -f1 | sort -u > /runtime-pkgs.txt; \
+    cp -a /opt/rocm/lib/rocblas /rocm-rt/lib/; \
+    if [ -d /opt/rocm/lib/hipblaslt ]; then cp -a /opt/rocm/lib/hipblaslt /rocm-rt/lib/; fi; \
+    cp /opt/rocm/bin/rocminfo /rocm-rt/bin/; \
+    find /rocm-rt/lib/rocblas /rocm-rt/lib/hipblaslt -type f -name '*gfx*' ! -name '*gfx1100*' -delete 2>/dev/null || true; \
+    cat /runtime-pkgs.txt; du -sh /rocm-rt/lib/* | sort -h | tail
+
+# ---------- stage 2: slim runtime ----------
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv curl ca-certificates libgomp1 libcurl4t64 libssl3t64 \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
+ && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
+ && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
+    fastapi uvicorn openai httpx requests claw-compactor cryptography huggingface_hub
+
+ARG QUANT=UD-IQ3_XXS
+ARG BAKE_ENGRAM=1
+RUN set -eux; \
+    if [ "$BAKE_ENGRAM" = 1 ]; then \
+      hf download unsloth/Qwen4-35B-A3B-GGUF --include "${QUANT}/*" --local-dir /models; \
+    else \
+      hf download unsloth/Qwen4-35B-A3B-GGUF --include "${QUANT}/*" --exclude "${QUANT}/*-00002-of-00002.gguf" --local-dir /models; \
+    fi; \
+    test -n "$(ls /models/${QUANT}/*-00001-of-*.gguf)"
+
+ARG WITH_MMPROJ=0
+RUN if [ "$WITH_MMPROJ" = "1" ]; then \
+      hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-BF16.gguf --local-dir /models; \
+    fi
+
+# Distro libs the binary links (list from stage 1), then AMD's runtime libs and rocminfo.
+COPY --from=build /runtime-pkgs.txt /tmp/runtime-pkgs.txt
+RUN apt-get update && xargs -a /tmp/runtime-pkgs.txt apt-get install -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/* /tmp/runtime-pkgs.txt
+COPY --from=build /rocm-rt/ /opt/rocm/
+
+ENV LD_LIBRARY_PATH=/opt/llama/bin:/opt/rocm/lib PATH=/venv/bin:/opt/rocm/bin:$PATH \
+    PORT=8081 CTX=65536 KV=q8_0 SPEC=1 QUANT=${QUANT} BAKE_ENGRAM=${BAKE_ENGRAM}
+
+COPY --from=build /src/build/bin/ /opt/llama/bin/
+COPY --from=build /src/scripts/moe-cache-tune.py /opt/
+RUN if ldd /opt/llama/bin/llama-server | grep 'not found'; then echo MISSING LIBS; exit 1; fi
+
+WORKDIR /app
+COPY entrypoint.sh app.py /app/
+RUN chmod +x /app/entrypoint.sh
+ENTRYPOINT ["/app/entrypoint.sh"]

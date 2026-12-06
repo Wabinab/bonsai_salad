@@ -1,0 +1,11 @@
+# syntax=docker/dockerfile:1
+# DIAGNOSTIC ONLY. Deploy on ONE Salad AMD replica, read the container logs, delete it.
+# Question it answers: does Vulkan see the 7900 through WSL2 (/dev/dxg -> Mesa dzn -> D3D12)?
+# Native RADV needs /dev/dri + the amdgpu kernel driver; Salad AMD containers have neither.
+# Stock Ubuntu 24.04 mesa-vulkan-drivers has no dzn, hence the kisak PPA.
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends software-properties-common ca-certificates gnupg \
+ && add-apt-repository -y ppa:kisak/turtle \
+ && apt-get update && apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools \
+ && rm -rf /var/lib/apt/lists/*
+CMD ["bash", "-c", "ls -la /dev/dxg /dev/dri /usr/lib/wsl/lib; ls /usr/share/vulkan/icd.d; MESA_D3D12_DEFAULT_ADAPTER_NAME=AMD vulkaninfo --summary 2>&1 | head -60; sleep infinity"]
