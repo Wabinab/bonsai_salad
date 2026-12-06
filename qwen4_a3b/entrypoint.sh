@@ -19,7 +19,8 @@ cd /app
 Q="${QUANT:?set QUANT, e.g. UD-IQ3_XXS}"
 # Always sync: a no-op when the files are complete (baked or kept across a restart), resumes a partial download.
 # If HF is unreachable we still try whatever is on disk; llama-server then fails loudly and Salad restarts us.
-hf download unsloth/Qwen4-35B-A3B-GGUF --include "$Q/*" --local-dir /models || echo "[boot] hf download failed; trying files on disk"
+INC=("$Q/*"); [ "${MMPROJ:-on}" != off ] && INC+=("mmproj-BF16.gguf")   # projector lives at the repo root, not in $Q/
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "${INC[@]}" --local-dir /models || echo "[boot] hf download failed; trying files on disk"
 GGUF=$(ls /models/"$Q"/*-00001-of-*.gguf | head -1)
 
 # PORT is where app.py looks for llama-server.
