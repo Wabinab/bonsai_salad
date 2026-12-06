@@ -43,8 +43,8 @@ RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
 # Optional bake (empty = model-less image). Last big layer. Vision projector: WITH_MMPROJ=1 (runs on CPU).
 ARG QUANT=
 ARG WITH_MMPROJ=0
-RUN if [ -n "$QUANT" ]; then hf download unsloth/Qwen4-35B-A3B-GGUF --include "${QUANT}/*" --local-dir /models; fi
-RUN if [ "$WITH_MMPROJ" = "1" ]; then hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-BF16.gguf --local-dir /models; fi
+RUN if [ -n "$QUANT" ]; then /venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "${QUANT}/*" --local-dir /models; fi
+RUN if [ "$WITH_MMPROJ" = "1" ]; then /venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-BF16.gguf --local-dir /models; fi
 
 # PORT is llama-server's port: app.py reads it to find llama (the app itself listens on 8000).
 ENV LD_LIBRARY_PATH=/opt/llama/bin PATH=/venv/bin:$PATH \
