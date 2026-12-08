@@ -54,8 +54,8 @@ RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
 
 ARG QUANT=
 ARG WITH_MMPROJ=0
-RUN if [ -n "$QUANT" ]; then hf download unsloth/Qwen4-35B-A3B-GGUF --include "${QUANT}/*" --local-dir /models; fi
-RUN if [ "$WITH_MMPROJ" = "1" ]; then hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-BF16.gguf --local-dir /models; fi
+RUN if [ -n "$QUANT" ]; then /venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF --include "${QUANT}/*" --local-dir /models; fi
+RUN if [ "$WITH_MMPROJ" = "1" ]; then /venv/bin/hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-BF16.gguf --local-dir /models; fi
 
 # Distro libs the binary links (list from stage 1), then AMD's runtime libs and rocminfo.
 COPY --from=build /runtime-pkgs.txt /tmp/runtime-pkgs.txt
