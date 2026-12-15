@@ -1,0 +1,7 @@
+FROM ghcr.io/wabinab/bonsai25:xyz-turing-v0.1
+
+# Overwrite the baked-in args file with the one that has -fa off
+COPY args.xyz.nofa /app/args.xyz
+
+# Optional belt-and-suspenders: keep the env var as well
+ENV LLAMA_ARG_FLASH_ATTN=off
