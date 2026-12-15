@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+# Bonsai 2.5 27B + DSpine drafter on NInfer. Replaces the llama.cpp build entirely.
+# Needs next to this file: entrypoint.sh, app.py
+#
+#   docker buildx build -f Dockerfile.dspine -t ghcr.io/wabinab/bonsai25:dspine-v0.1 --push .
+#
+# Pin by digest once it works (the tag is mutable):
+#   --build-arg BASE=ghcr.io/iamwavecut/ninfer-all@sha256:<digest>
+ARG CUDA_TAG=cuda13.4
+FROM ghcr.io/iamwavecut/ninfer-all:${CUDA_TAG}
+FROM ${BASE}
+
+# Assumes the base is Debian/Ubuntu-based. If apt is missing, this is the line that fails.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# Models first (biggest, least volatile). File names come from the READMEs; verify they resolve.
+ARG DRAFT=Bonsai-2.5-27B-DSpine-r3-q4mid-ninfer-v3.ninfer
+RUN mkdir -p /models \
+ && curl -fL --retry 5 --retry-delay 5 -o /models/target.ninfer \
+    https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-v3/resolve/main/Ternary-Bonsai-2.5-27B-PTQ1_0-ninfer-v3.ninfer \
+ && curl -fL --retry 5 --retry-delay 5 -o /models/draft.ninfer \
+    https://huggingface.co/Developers13/Ternary-Bonsai-2.5-27B-DSpine-NInfer-v3/resolve/main/${DRAFT}
+
+RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
+ && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
+ && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
+    fastapi uvicorn openai httpx requests claw-compactor cryptography
+
+# 116000 = the README's 12 GB setting. DRAFT_TOKENS: 7 = mixed use, 11 = agentic/coding.
+ENV PATH=/venv/bin:$PATH PORT=8081 UVICORN_HOST=:: \
+    BONSAI_HOST=127.0.0.1 BONSAI_CTX=116000 DRAFT_TOKENS=11
+
+WORKDIR /app
+COPY app_dspine.py /app/app.py
+COPY entrypoint.dspine.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+ENTRYPOINT ["/app/entrypoint.sh"]
