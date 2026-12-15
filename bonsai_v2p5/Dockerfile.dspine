@@ -8,7 +8,6 @@
 #   --build-arg BASE=ghcr.io/iamwavecut/ninfer-all@sha256:<digest>
 ARG CUDA_TAG=cuda13.4
 FROM ghcr.io/iamwavecut/ninfer-all:${CUDA_TAG}
-FROM ${BASE}
 
 # Assumes the base is Debian/Ubuntu-based. If apt is missing, this is the line that fails.
 RUN apt-get update && apt-get install -y --no-install-recommends \
