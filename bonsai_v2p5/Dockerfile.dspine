@@ -29,7 +29,7 @@ RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
     fastapi uvicorn openai httpx requests claw-compactor cryptography
 
 # 116000 = the README's 12 GB setting. DRAFT_TOKENS: 7 = mixed use, 11 = agentic/coding.
-ENV PATH=/venv/bin:$PATH PORT=8081 UVICORN_HOST=:: \
+ENV PATH=/venv/bin:/opt/ninfer/multi:$PATH PORT=8081 UVICORN_HOST=:: \
     BONSAI_HOST=127.0.0.1 BONSAI_CTX=116000 DRAFT_TOKENS=11
 
 WORKDIR /app

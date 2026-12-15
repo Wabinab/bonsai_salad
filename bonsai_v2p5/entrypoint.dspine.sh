@@ -4,7 +4,7 @@ cd /app
 
 # No mmproj, no TEST_KERNELS: those were llama.cpp-only.
 # Slot count is controlled by --host-state-slots / --device-state-slots (no --parallel here).
-ninfer-serve /models/target.ninfer \
+/opt/ninfer/multi/ninfer-serve /models/target.ninfer \
   --model-id bonsai-2-25-27b \
   --kv-dtype rk4v4-e8 \
   --spec dspine --draft-model /models/draft.ninfer \
