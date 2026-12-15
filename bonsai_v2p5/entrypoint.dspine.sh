@@ -14,7 +14,7 @@ ninfer-serve /models/target.ninfer \
   --default-thinking-budget 8192 \
   --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 \
   --reasoning-loop conclude \
-  --vision-cpu \
+  --vision-cpu --vision-max-merged 1024 \
   --host "${BONSAI_HOST}" --port "${PORT}" &
 LLAMA=$!
 python /app/app.py &
