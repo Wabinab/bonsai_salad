@@ -2,6 +2,14 @@
 set -u
 cd /app
 
+if ! /opt/llama/bin/llama-server --list-devices 2>&1 | grep -q ROCm0; then
+  echo "[boot] no ROCm GPU, reallocating"
+  curl -sf --noproxy '*' -X POST http://169.254.169.254/v1/reallocate \
+    -H 'Metadata: true' -H 'Content-Type: application/json' \
+    -d '{"reason":"no ROCm device detected"}' && sleep 300
+  exit 1
+fi
+
 # Deploy-time knobs (Salad env), nothing needs a rebuild:
 #   QUANT=UD-IQ3_XXS     REQUIRED unless baked. Folder in unsloth/Qwen4-35B-A3B-GGUF. Env overrides the baked one
 #   HF_TOKEN=...         Salad secret; authenticated downloads get higher HF rate limits

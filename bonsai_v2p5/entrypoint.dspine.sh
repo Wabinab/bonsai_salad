@@ -11,7 +11,6 @@ cd /app
   --draft-tokens "${DRAFT_TOKENS}" --adaptive-mtp \
   --max-context "${BONSAI_CTX}" --kv-capacity "${BONSAI_CTX}" \
   --host-kv-mib 2048 --host-state-slots 2 --device-state-slots 0 \
-  --default-thinking-budget 8192 \
   --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 \
   --reasoning-loop conclude \
   --vision-cpu --vision-max-merged 1024 \
