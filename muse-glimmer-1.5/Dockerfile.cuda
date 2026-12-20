@@ -1,0 +1,81 @@
+# syntax=docker/dockerfile:1
+# Muse Glimmer 1.5 30B (Unsloth UD GGUF) on MAINLINE llama.cpp, CUDA. Deployed on MODAL, not Salad.
+#   docker build -f Dockerfile.cuda --build-arg REF=b12xxx -t ghcr.io/wabinab/muse-glimmer:cuda .
+# REF = release TAG (b####) at or after ggml-org/llama.cpp#33626 (shallow clone by tag).
+#
+# The image has NO model by default. The quant is picked per Modal function with the env var
+# QUANT (UD-IQ2_XXS, UD-IQ3_XXS, UD-IQ4_XS, UD-Q4_K_XL, ...) and entrypoint.sh downloads it from
+# HF at boot (set HF_TOKEN for higher rate limits; give the function a Modal Volume on /models
+# or >= 40 GB disk). unsloth/Muse-Glimmer-1.5-30B-GGUF keeps every file at the repo ROOT:
+#   Muse-Glimmer-1.5-30B-<QUANT>.gguf
+#   mmproj-Muse-Glimmer-1.5-30B-{Q4_K_M,BF16}.gguf    vision projector, runs on CPU
+#   dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf           default DFlash-2 drafter (SPEC=1)
+# To bake a quant in once you've settled: --build-arg QUANT=UD-IQ4_XS
+#   IQ4_XS + KV q8_0 @ CTX=262144 + drafter ~ 21.3 GB VRAM -> any >= 24 GB Modal GPU.
+#   On 40 GB+ cards you can set CTX=1048576 (KV q8_0 then ~7 GB; total ~26.5 GB).
+#
+# Differences from the ROCm/Salad image on purpose:
+#   * app_modal.py from the build context is copied in AS /app/app.py, so the shared entrypoint
+#     (`python /app/app.py`) stays byte-identical with the Salad image.
+#   * REQUIRE_ROCM is NOT set -> the entrypoint skips Salad's no-GPU reallocate check (Modal has
+#     no 169.254.169.254 metadata service; that check would crash-loop the container here).
+
+ARG CUDA_VERSION=13.5.0
+ARG UBUNTU=26.04
+
+# ---------- stage 1: compile (no GPU needed) ----------
+FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU} AS build
+ARG REPO=https://github.com/ggml-org/llama.cpp
+ARG REF
+ARG JOBS=8
+# Add 80 for A100, 90 for H100 if your Modal GPU types need them.
+ARG CUDA_ARCHS="86;89;120"
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git cmake build-essential ca-certificates libssl-dev libcurl4-openssl-dev \
+ && rm -rf /var/lib/apt/lists/*
+RUN test -n "$REF" && git clone --depth 1 --branch "$REF" "$REPO" /src
+WORKDIR /src
+RUN cmake -B build -DGGML_CUDA=ON -DGGML_NATIVE=OFF -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHS}" \
+      -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_WEBUI=OFF \
+ && cmake --build build --config Release -j${JOBS} --target llama-server
+
+# ---------- stage 2: runtime ----------
+FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU}
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv curl ca-certificates libgomp1 libcurl4t64 libssl3t64 \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
+ && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
+ && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
+    fastapi uvicorn openai httpx requests claw-compactor cryptography huggingface_hub
+
+# Optional bake (empty QUANT = model-less image). Last big layer. Build-context file: app_modal.py.
+# MMPROJ_BAKE: q4 = INT4 Q4_K_M projector (1.66 GB, default) | bf16 | off. DFLASH=1 bakes the drafter.
+ARG QUANT=
+ARG MMPROJ_BAKE=q4
+ARG DFLASH=1
+RUN if [ -n "$QUANT" ]; then /venv/bin/hf download unsloth/Muse-Glimmer-1.5-30B-GGUF \
+      --include "Muse-Glimmer-1.5-30B-${QUANT}*.gguf" --local-dir /models; fi
+RUN if [ "$MMPROJ_BAKE" = "bf16" ]; then /venv/bin/hf download unsloth/Muse-Glimmer-1.5-30B-GGUF \
+      mmproj-Muse-Glimmer-1.5-30B-BF16.gguf --local-dir /models; \
+    elif [ "$MMPROJ_BAKE" = "q4" ]; then /venv/bin/hf download unsloth/Muse-Glimmer-1.5-30B-GGUF \
+      mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --local-dir /models; fi
+RUN if [ "$DFLASH" = "1" ]; then /venv/bin/hf download unsloth/Muse-Glimmer-1.5-30B-GGUF \
+      dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --local-dir /models; fi
+
+# PORT is llama-server's port: the app looks there. CTX/KV defaults sized for IQ4_XS @ 256K on 24 GB.
+ENV LD_LIBRARY_PATH=/opt/llama/bin PATH=/venv/bin:$PATH \
+    PORT=8081 CTX=262144 KV=q8_0 SPEC=1 QUANT=${QUANT}
+
+COPY --from=build /src/build/bin/ /opt/llama/bin/
+# Fail the build on missing shared libs. libcuda is injected by the driver at runtime.
+RUN if ldd /opt/llama/bin/llama-server | grep 'not found' | grep -v libcuda; then echo MISSING LIBS; exit 1; fi
+
+WORKDIR /app
+COPY entrypoint.sh /app/entrypoint.sh
+COPY app_modal.py /app/app.py
+RUN chmod +x /app/entrypoint.sh
+ENTRYPOINT ["/app/entrypoint.sh"]
