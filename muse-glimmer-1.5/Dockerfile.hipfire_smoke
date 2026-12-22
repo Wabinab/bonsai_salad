@@ -1,0 +1,32 @@
+# syntax=docker/dockerfile:1
+# Smoke test: does hipfire run on Salad WSL2 at all? Muse Glimmer 1.0, text only.
+# Needs next to this file: entrypoint.hipfire.sh, app_hipfire.py
+#   docker buildx build --platform linux/amd64 -f Dockerfile.hipfire-smoke-v0.1 \
+#     -t ghcr.io/wabinab/muse-glimmer:hipfire-smoke-v0.1 --push .
+FROM rocm/dev-ubuntu-26.04:10.1.0-full
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl ca-certificates python3-venv \
+ && rm -rf /var/lib/apt/lists/*
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
+    fastapi uvicorn openai httpx requests claw-compactor cryptography huggingface_hub
+
+# Engine: prebuilt daemon, CLI and gfx1100 kernels. Nothing compiles.
+ARG REF=v0.4.8
+RUN mkdir -p /root/.hipfire \
+ && curl -fsSL https://github.com/warpfront/hipfire/releases/download/${REF}/hipfire-${REF}-linux-rocm-gfx1100-x64.tar.gz \
+    | tar -xz -C /root/.hipfire
+
+# Smoke-test model, baked in: hipfire's published Glimmer 1.0 speed quant (16.3 GB, public, no token).
+RUN /venv/bin/hf download hipfire-models/muse-glimmer-30b muse-glimmer-30b.mq4r --local-dir /models
+
+RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
+ && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
+ && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
+
+ENV PATH=/venv/bin:/root/.hipfire/bin:/opt/rocm/bin:$PATH HSA_ENABLE_DXG_DETECTION=1 \
+    PORT=8081 CTX=32768 MODEL=/models/muse-glimmer-30b.mq4r
+RUN command -v hipfire
+WORKDIR /app
+COPY app_hipfire.py /app/app.py
+COPY --chmod=755 entrypoint.hipfire.sh /app/entrypoint.sh
+ENTRYPOINT ["/app/entrypoint.sh"]
