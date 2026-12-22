@@ -15,11 +15,11 @@ fi
 # DFlash2 is inside the .ninfer file. Vision cannot run on CPU for Glimmer: overlay keeps
 # its weights in host RAM and computes on the GPU.
 ninfer-serve /models/target.ninfer \
-  --model-id muse-glimmer-1.5-30b \
+  --model-id "${MODEL_NAME}" \
   --max-context "${CTX}" --kv-capacity "${CTX}" --max-concurrency 1 \
   --kv-dtype "${KV}" \
   --spec dflash2 --draft-tokens "${DRAFT_TOKENS}" --lookup-ngram 8 \
-  --vision-cpu --vision-max-merged 1024 \
+  --vision --vision-residency overlay --vision-max-merged 1024 \
   --embedding-residency host \
   --host-kv-mib 2048 --host-state-slots 2 --device-state-slots 0 \
   --host 127.0.0.1 --port "${PORT}" ${NINFER_ARGS:-} &
