@@ -26,8 +26,7 @@ RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/release
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
     fastapi uvicorn openai httpx requests claw-compactor cryptography
 
-# They found that drafting at 7 is faster than 15
-ENV PATH=/venv/bin:/opt/ninfer/multi:$PATH PORT=8081 UVICORN_HOST=:: \
+ENV PATH=/venv/bin:/opt/ninfer/multi:$PATH PORT=8081 UVICORN_HOST=:: MODEL_NAME=muse-glimmer-1.5-30b \
     CTX=262144 KV=int8 DRAFT_TOKENS=7 REQUIRE_GPU=1
 # Fail the build, not the deploy, if the base image moved the binary.
 RUN command -v ninfer-serve
