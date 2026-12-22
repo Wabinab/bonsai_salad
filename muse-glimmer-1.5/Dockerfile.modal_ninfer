@@ -1,0 +1,7 @@
+# syntax=docker/dockerfile:1
+# Thin Modal layer over the Salad image: swaps the app, disables the Salad reallocate check.
+#   docker build -f Dockerfile.modal -t ghcr.io/wabinab/muse-glimmer:modal-ninfer-nvfp4-v0.1 .
+ARG BASE=ghcr.io/wabinab/muse-glimmer:ninfer-nvfp4-v0.1
+FROM ${BASE}
+ENV REQUIRE_GPU=0
+COPY app_modal.py /app/app.py
