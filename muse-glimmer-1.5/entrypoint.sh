@@ -5,7 +5,7 @@ cd /app
 # ROCm/Salad images only (they bake REQUIRE_ROCM=1): when no AMD device enumerates, ask the host
 # to reallocate and die so the group gets rescheduled. The CUDA image for Modal leaves it unset
 # and skips this whole block (Modal has no Salad metadata service; it would crash-loop there).
-if [ "${REQUIRE_ROCM:-0}" = 1 ] && ! /opt/llama/bin/llama-server --list-devices 2>&1 | grep -q ROCm0; then
+if [ "${REQUIRE_ROCM:-0}" = 1 ] && ! rocminfo 2>/dev/null | grep -q 'Device Type:[[:space:]]*GPU'; then
   echo "[boot] no ROCm GPU, reallocating"
   curl -sf --noproxy '*' -X POST http://169.254.169.254/v1/reallocate \
     -H 'Metadata: true' -H 'Content-Type: application/json' \
