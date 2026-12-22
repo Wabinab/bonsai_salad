@@ -1,0 +1,4 @@
+FROM ghcr.io/wabinab/muse-glimmer:ninfer-nvfp4-v0.1
+ENV MODEL_NAME=muse-glimmer-1.5-30b
+COPY app_ninfer.py /app/app.py
+COPY --chmod=755 entrypoint.ninfer.sh /app/entrypoint.sh
