@@ -27,6 +27,6 @@ ENV PATH=/venv/bin:/root/.hipfire/bin:/opt/rocm/bin:$PATH HSA_ENABLE_DXG_DETECTI
     PORT=8081 CTX=32768 MODEL=/models/muse-glimmer-30b.mq4r
 RUN command -v hipfire
 WORKDIR /app
-COPY app_hipfire.py /app/app.py
+COPY app.py /app/
 COPY --chmod=755 entrypoint.hipfire.sh /app/entrypoint.sh
 ENTRYPOINT ["/app/entrypoint.sh"]
