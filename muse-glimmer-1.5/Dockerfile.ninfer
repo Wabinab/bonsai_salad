@@ -8,14 +8,16 @@ ARG BASE=ghcr.io/iamwavecut/ninfer-all:cuda13.4
 FROM ${BASE}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-venv curl ca-certificates \
+    python3 python3-venv curl ca-certificates aria2 \
  && rm -rf /var/lib/apt/lists/*
 
 # Model first (biggest, least volatile). Uncensored: override both ARGs.
 ARG MODEL_REPO=WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all
 ARG MODEL_FILE=Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer
-RUN mkdir -p /models \
- && curl -fL --retry 5 --retry-delay 5 -o /models/target.ninfer \
+# HF token is optional: pass --secret id=hf_token,env=HF_TOKEN
+RUN --mount=type=secret,id=hf_token mkdir -p /models \
+ && T=$(cat /run/secrets/hf_token 2>/dev/null || true) \
+ && aria2c ${T:+"--header=Authorization: Bearer $T"} -x16 -s16 --file-allocation=none --max-tries=5 --retry-wait=5 -d /models -o target.ninfer \
     https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}
 
 RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
@@ -24,7 +26,7 @@ RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/release
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
     fastapi uvicorn openai httpx requests claw-compactor cryptography
 
-# They found out drafting at 7 is faster than 15. 
+# They found that drafting at 7 is faster than 15
 ENV PATH=/venv/bin:/opt/ninfer/multi:$PATH PORT=8081 UVICORN_HOST=:: \
     CTX=262144 KV=int8 DRAFT_TOKENS=7 REQUIRE_GPU=1
 # Fail the build, not the deploy, if the base image moved the binary.
