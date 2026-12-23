@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Muse Glimmer 1.5 (own MQ4G256V2 quant, 18.6 GB) on hipfire. 7900 XTX (24 GB). Text only, no drafter.
-# Needs next to this file: entrypoint.hipfire.sh, app_hipfire.py
+# Needs next to this file: entrypoint.hipfire.sh, app.py
 #   docker buildx build --platform linux/amd64 -f Dockerfile.hipfire --secret id=hf_token,env=HF_TOKEN \
 #     -t ghcr.io/wabinab/muse-glimmer:hipfire-mq4-v0.1 --push .
 FROM rocm/dev-ubuntu-26.04:10.1.0-full
@@ -17,7 +17,7 @@ RUN mkdir -p /root/.hipfire \
     | tar -xz -C /root/.hipfire
 
 # Model (private repo -> token comes from the build secret, never stored in the image).
-ARG HF_REPO=wabinab/Muse-Glimmer-1.5-30B-hipfire
+ARG HF_REPO=wabinab/Muse-Glimmer-1.5-hipfire
 RUN --mount=type=secret,id=hf_token \
     HF_TOKEN=$(cat /run/secrets/hf_token) /venv/bin/hf download ${HF_REPO} glimmer15.mq4 --local-dir /models
 
@@ -26,9 +26,9 @@ RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/release
  && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
 
 ENV PATH=/venv/bin:/root/.hipfire/bin:/opt/rocm/bin:$PATH HSA_ENABLE_DXG_DETECTION=1 \
-    PORT=8081 CTX=32768 MODEL=/models/glimmer15.mq4
+    PORT=8081 CTX=32768 MODEL=/models/glimmer15.mq4 MODEL_NAME=/models/glimmer15.mq4
 RUN command -v hipfire
 WORKDIR /app
-COPY app.py /app/
+COPY app.py /app/app.py
 COPY --chmod=755 entrypoint.hipfire.sh /app/entrypoint.sh
 ENTRYPOINT ["/app/entrypoint.sh"]
