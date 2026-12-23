@@ -127,7 +127,7 @@ INFERENCE_DEFAULTS = {"max_tokens": 32768, "temperature": 1.0, "top_p": 0.95,
 REASONING_EFFORTS = ("xhigh","high","low","off")  # "low" is unsupported by the model (behaves like xhigh)
 
 PORT = int(os.environ.get('PORT', '8081'))
-MODEL_NAME = 'qwen4-35b-a3b'   # must match --alias in entrypoint.sh
+MODEL_NAME = os.environ.get("MODEL_NAME", "muse-glimmer-1.5-30b")
 MLKEM_PATH = '/usr/local/bin/mlkem-generator'
 # MASTER = base64.b64decode(os.environ['HS_MASTER_KEY'])   # 32 bytes, identical on every replica
 # TOKEN_TTL = 15 * 60
