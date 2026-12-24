@@ -1,34 +1,80 @@
 # syntax=docker/dockerfile:1
-# Qwen4-35B-A3B (UD-IQ4_XS) on Carnelian, gfx1100. Model is downloaded and packed at first boot (disk >= 65 GB).
-#   docker build -f Dockerfile.rocm -t ghcr.io/wabinab/qwen4:carnelian .
-# Single stage on purpose: nothing to hand-copy, rocminfo included, bigger image.
-# Vision runs on the CPU (strata-vision + mmproj-F16.gguf): ~0.9 GB RAM, no VRAM.
-FROM rocm/dev-ubuntu-24.04:7.2.4-complete
-ARG REF=rx7900xtx
+# Qwen4-35B-A3B on Carnelian, ROCm/HIP, gfx1100 only. Full bake, slim runtime.
+#   docker buildx build --platform linux/amd64 -f Dockerfile.rocm --build-arg REF=rx7900xtx \
+#     -t ghcr.io/wabinab/qwen4-35b:carnelian-rocm-v0.1 --push .
+ARG ROCM_TAG=7.2.4-complete
+
+# ---------- stage 1: compile on AMD's ROCm image ----------
+FROM rocm/dev-ubuntu-24.04:${ROCM_TAG} AS build
+ARG REPO=https://github.com/android-imdad/Carnelian
+ARG REF
+ARG JOBS=8
+ARG GPU_TARGETS="gfx1100"
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    git cmake ninja-build build-essential python3-venv curl ca-certificates \
+    git cmake ninja-build build-essential ca-certificates \
  && rm -rf /var/lib/apt/lists/*
+RUN test -n "$REF" && git clone --depth 1 --branch "$REF" "$REPO" /src
+WORKDIR /src
+RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+    cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON \
+      -DCMAKE_HIP_ARCHITECTURES="${GPU_TARGETS}" "-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL" \
+ && cmake --build build --target strata -j${JOBS}
+# Picture reader, CPU only.
+RUN cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+ && cmake --build build-vision --target strata-vision -j${JOBS}
+# Split what the binaries link: AMD libs get copied, everything else becomes an apt package list.
+RUN set -eux; mkdir -p bin /rocm-rt/lib /rocm-rt/bin; \
+    cp build/strata bin/; cp "$(find build-vision -type f -name strata-vision | head -1)" bin/; \
+    find build build-vision -name '*.so*' -exec cp -a {} bin/ \; ; \
+    LD_LIBRARY_PATH=/src/bin:/opt/rocm/lib ldd bin/* /opt/rocm/bin/rocminfo 2>/dev/null \
+      | awk '/=> \//{print $3}' | sort -u > /libs.txt; \
+    grep '^/opt/rocm' /libs.txt | xargs -I{} cp -L {} /rocm-rt/lib/; \
+    grep -v -e '^/opt' -e '^/src' /libs.txt | xargs -n1 realpath | xargs dpkg -S 2>/dev/null \
+      | cut -d: -f1 | sort -u > /runtime-pkgs.txt; \
+    cp -a /opt/rocm/lib/rocblas /rocm-rt/lib/; \
+    if [ -d /opt/rocm/lib/hipblaslt ]; then cp -a /opt/rocm/lib/hipblaslt /rocm-rt/lib/; fi; \
+    cp /opt/rocm/bin/rocminfo /rocm-rt/bin/; \
+    find /rocm-rt/lib/rocblas /rocm-rt/lib/hipblaslt -type f -name '*gfx*' ! -name '*gfx1100*' -delete 2>/dev/null || true; \
+    rm -rf .git build build-vision; \
+    cat /runtime-pkgs.txt; du -sh /rocm-rt/lib/* | sort -h | tail
 
-RUN git clone --depth 1 --branch "$REF" https://github.com/android-imdad/Carnelian /opt/carnelian
-RUN cd /opt/carnelian && cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_PREFIX_PATH=/opt/rocm -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON \
-      -DCMAKE_HIP_ARCHITECTURES=gfx1100 "-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL" \
- && cmake --build build --target strata -j8
+# ---------- stage 2: download and pack the model ----------
+FROM ubuntu:24.04 AS model
+ARG QUANT=UD-IQ4_XS
+ARG WITH_MMPROJ=1
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
+ && python3 -m venv /venv && /venv/bin/pip install --no-cache-dir numpy huggingface_hub
+COPY --from=build /src/terminal /src/terminal
+# Optional: --secret id=HF_TOKEN,env=HF_TOKEN
+RUN --mount=type=secret,id=HF_TOKEN,env=HF_TOKEN <<EOT
+set -eux
+export PATH=/venv/bin:$PATH
+T=/src/terminal/tools M=/models D=/tmp/dl
+mkdir -p $M/rest /parts
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "${QUANT}/*" --local-dir $D
+if [ "$WITH_MMPROJ" = 1 ]; then hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf --local-dir $M/rest; fi
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors --local-dir $D/df2
+python $T/qwen4_split_gguf.py --gguf $D/${QUANT}/*-00001-of-*.gguf --out $M/trunk40.gguf
+rm $D/${QUANT}/*-00001-of-*.gguf
+python $T/iq_pack.py --gguf $M/trunk40.gguf --compat-bf16 --out $M/pack
+python $T/qwen4_neutral_profile.py $M/rest/profile.bin
+python $T/dflash2_pack.py $D/df2/model.safetensors $D/df2/config.json $M/rest/df2.pack
+mv $M/pack $M/rest/pack
+# GHCR: keep every layer small. 4 GiB pieces, one directory (= one layer) each.
+split -b 4G $D/${QUANT}/*-00002-of-*.gguf /parts/ple. ; rm -r $D
+split -b 4G $M/trunk40.gguf /parts/trunk. ; rm $M/trunk40.gguf
+i=0; for f in /parts/*.*; do mkdir /parts/p$i; mv $f /parts/p$i/; i=$((i+1)); done
+test $i -le 10
+for n in 0 1 2 3 4 5 6 7 8 9; do mkdir -p /parts/p$n; done
+# The pack was built against /models/pack, so keep that path working.
+ln -s rest/pack $M/pack
+EOT
 
-# Vision reader (Dioptase "Vision"): strata-vision built for the CPU from
-# terminal/tools/vision of the same code, so the picture encoder never touches VRAM.
-# No HIP/ROCm flags here on purpose. If the repo instead ships the tool as a target of
-# the engine build, fall back to that.
-RUN cd /opt/carnelian && if [ -f terminal/tools/vision/CMakeLists.txt ]; then \
-      cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
-   && cmake --build build-vision --target strata-vision -j8; \
-    else \
-      cmake --build build --target strata-vision -j8; \
-    fi
-
-# Fail the BUILD if the reader is missing or in an unexpected folder, instead of booting text-only.
-RUN ln -s "$(find /opt/carnelian/build* -type f -name strata-vision | head -1)" /usr/local/bin/strata-vision \
- && test -x /usr/local/bin/strata-vision
+# ---------- stage 3: slim runtime ----------
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv curl ca-certificates libgomp1 libcurl4t64 libssl3t64 \
+ && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
  && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
@@ -36,8 +82,30 @@ RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/release
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
     numpy fastapi uvicorn openai httpx requests claw-compactor cryptography huggingface_hub
 
-# No LD_LIBRARY_PATH here: Salad injects librocdxg through it.
-ENV PATH=/venv/bin:/opt/rocm/bin:$PATH PORT=8081 CTX=131072
+# Distro libs the binaries link (list from stage 1), then AMD's runtime libs and rocminfo.
+COPY --from=build /runtime-pkgs.txt /tmp/runtime-pkgs.txt
+RUN apt-get update && xargs -a /tmp/runtime-pkgs.txt apt-get install -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/* /tmp/runtime-pkgs.txt
+COPY --from=build /rocm-rt/ /opt/rocm/
+
+ENV LD_LIBRARY_PATH=/opt/carnelian/bin:/opt/rocm/lib PATH=/venv/bin:/opt/rocm/bin:$PATH \
+    PORT=8081 CTX=131072 KV=int8
+
+COPY --from=build /src /opt/carnelian
+RUN if ldd /opt/carnelian/bin/* | grep 'not found'; then echo MISSING LIBS; exit 1; fi
+
+COPY --from=model /models/ /models/
+COPY --from=model /parts/p0 /parts/p0
+COPY --from=model /parts/p1 /parts/p1
+COPY --from=model /parts/p2 /parts/p2
+COPY --from=model /parts/p3 /parts/p3
+COPY --from=model /parts/p4 /parts/p4
+COPY --from=model /parts/p5 /parts/p5
+COPY --from=model /parts/p6 /parts/p6
+COPY --from=model /parts/p7 /parts/p7
+COPY --from=model /parts/p8 /parts/p8
+COPY --from=model /parts/p9 /parts/p9
+
 WORKDIR /app
 COPY app_carnelian.py /app/app.py
 COPY entrypoint.carnelian.sh /app/entrypoint.sh
