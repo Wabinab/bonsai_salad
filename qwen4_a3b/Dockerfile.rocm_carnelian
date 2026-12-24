@@ -18,7 +18,7 @@ WORKDIR /src
 RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
     cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
 			-DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON \
-			-DCMAKE_HIP_ARCHITECTURES="${GPU_TARGETS}" \
+			-DCMAKE_HIP_ARCHITECTURES="${GPU_TARGETS}" -DCMAKE_PREFIX_PATH="$(hipconfig -R)" \
 			"-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL" \
 			&& cmake --build build --target strata -j${JOBS}
 # Picture reader, CPU only.
