@@ -45,7 +45,7 @@ FROM ubuntu:24.04 AS model
 ARG QUANT=UD-IQ4_XS
 ARG WITH_MMPROJ=1
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
- && python3 -m venv /venv && /venv/bin/pip install --no-cache-dir numpy huggingface_hub
+ && python3 -m venv /venv && /venv/bin/pip install --no-cache-dir numpy huggingface_hub regex
 COPY --from=build /src/terminal /src/terminal
 # Optional: --secret id=HF_TOKEN,env=HF_TOKEN
 RUN --mount=type=secret,id=HF_TOKEN,env=HF_TOKEN <<EOT
