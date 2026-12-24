@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+# Qwen4-35B-A3B (UD-IQ4_XS) on Carnelian, gfx1100. Model is downloaded and packed at first boot (disk >= 65 GB).
+#   docker build -f Dockerfile.rocm -t ghcr.io/wabinab/qwen4:carnelian .
+# Single stage on purpose: nothing to hand-copy, rocminfo included, bigger image.
+# Vision runs on the CPU (strata-vision + mmproj-F16.gguf): ~0.9 GB RAM, no VRAM.
+FROM rocm/dev-ubuntu-24.04:7.2.4-complete
+ARG REF=rx7900xtx
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git cmake ninja-build build-essential python3-venv curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch "$REF" https://github.com/android-imdad/Carnelian /opt/carnelian
+RUN cd /opt/carnelian && cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_PREFIX_PATH=/opt/rocm -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON \
+      -DCMAKE_HIP_ARCHITECTURES=gfx1100 "-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL" \
+ && cmake --build build --target strata -j8
+
+# Vision reader (Dioptase "Vision"): strata-vision built for the CPU from
+# terminal/tools/vision of the same code, so the picture encoder never touches VRAM.
+# No HIP/ROCm flags here on purpose. If the repo instead ships the tool as a target of
+# the engine build, fall back to that.
+RUN cd /opt/carnelian && if [ -f terminal/tools/vision/CMakeLists.txt ]; then \
+      cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+   && cmake --build build-vision --target strata-vision -j8; \
+    else \
+      cmake --build build --target strata-vision -j8; \
+    fi
+
+# Fail the BUILD if the reader is missing or in an unexpected folder, instead of booting text-only.
+RUN ln -s "$(find /opt/carnelian/build* -type f -name strata-vision | head -1)" /usr/local/bin/strata-vision \
+ && test -x /usr/local/bin/strata-vision
+
+RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
+ && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
+ && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
+    numpy fastapi uvicorn openai httpx requests claw-compactor cryptography huggingface_hub
+
+# No LD_LIBRARY_PATH here: Salad injects librocdxg through it.
+ENV PATH=/venv/bin:/opt/rocm/bin:$PATH PORT=8081 CTX=131072
+WORKDIR /app
+COPY app_carnelian.py /app/app.py
+COPY entrypoint.carnelian.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+ENTRYPOINT ["/app/entrypoint.sh"]
