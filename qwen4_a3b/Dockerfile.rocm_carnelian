@@ -16,9 +16,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN test -n "$REF" && git clone --depth 1 --branch "$REF" "$REPO" /src
 WORKDIR /src
 RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
-    cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON \
-      -DCMAKE_HIP_ARCHITECTURES="${GPU_TARGETS}" "-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL" \
- && cmake --build build --target strata -j${JOBS}
+    cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+			-DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON \
+			-DCMAKE_HIP_ARCHITECTURES="${GPU_TARGETS}" \
+			"-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL" \
+			&& cmake --build build --target strata -j${JOBS}
 # Picture reader, CPU only.
 RUN cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
  && cmake --build build-vision --target strata-vision -j${JOBS}
