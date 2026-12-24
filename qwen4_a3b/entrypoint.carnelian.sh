@@ -34,7 +34,7 @@ VT=$(nproc)
 if [ "$VT" -gt 16 ]; then VT=16; fi   # the README setup runs the reader with 16 threads
 VSEC=
 if [ "${MMPROJ:-on}" != off ] && [ -x "$VEXE" ] && [ -f "$MM" ]; then
-  VSEC=" \"vision\": {\"exe\": \"$VEXE\", \"mmproj\": \"$MM\", \"gpu\": false, \"max_tokens\": 2048, \"threads\": $VT},"
+  VSEC=" \"vision\": {\"exe\": \"$VEXE\", \"mmproj\": \"$MM\", \"model\": \"$TRUNK\", \"gpu\": false, \"max_tokens\": 2048, \"threads\": $VT},"
 else
   echo "[boot] vision off or missing, starting text-only"
 fi
