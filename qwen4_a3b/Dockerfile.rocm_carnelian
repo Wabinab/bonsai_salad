@@ -84,7 +84,8 @@ RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/release
  && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
 COPY --from=build /src/terminal/requirements.txt /tmp/carnelian-requirements.txt
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
-    -r /tmp/carnelian-requirements.txt numpy fastapi uvicorn openai httpx requests claw-compactor cryptography huggingface_hub
+    -r /tmp/carnelian-requirements.txt numpy fastapi uvicorn openai httpx requests claw-compactor cryptography huggingface_hub \
+	&& /venv/bin/python -c "import jinja2, yaml, PIL, psutil, zstandard, regex"
 
 # Distro libs the binaries link (list from stage 1), then AMD's runtime libs and rocminfo.
 COPY --from=build /runtime-pkgs.txt /tmp/runtime-pkgs.txt
