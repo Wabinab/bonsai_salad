@@ -54,7 +54,7 @@ ARG CTX=131072
 ENV PATH=/venv/bin:/opt/ninfer/multi:$PATH PORT=8081 CTX=${CTX} TABLE=BF16 TABLE_DIR=/models
 
 WORKDIR /app
-COPY app.py /app/app.py
+COPY app_modal_ninfer.py /app/app.py
 COPY entrypoint.ninfer.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 ENTRYPOINT ["/app/entrypoint.sh"]

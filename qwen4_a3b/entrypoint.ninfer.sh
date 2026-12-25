@@ -18,11 +18,14 @@ cd /app
 #   KV=<dtype>           optional --kv-dtype passthrough. The card's checks mention INT8 KV and
 #                        BF16 KV for this model; RTX-PRO-6000 sets bf16 in the Modal script.
 #                        Unset = engine default. Replaces llama.cpp's -ctk/-ctv knob.
-#   EXPERT_RESIDENCY     device (default) | host | disk -- verified flag from ninfer's options.md.
-#                        host = the card's 24 GB recipe (experts pinned to RAM at boot: slower
-#                        cold load). disk = experts streamed from the baked artifact file, the
-#                        ninfer analog of the old --load-mode mmap --lazy-mode boot (fastest
-#                        cold start, some decode cost). device = everything on GPU (fits 48 GB+).
+#   EXPERT_RESIDENCY     device | host | disk -- verified flag from ninfer's options.md. Unset:
+#                        device on 40 GB+ cards; on smaller cards (< 40 GiB VRAM, e.g. A10 24 GB)
+#                        auto-selects disk instead, because device cannot fit there (20.1 GiB of
+#                        IQ4_XS weights vs 23,028 MiB usable after ECC). host = the card's 24 GB
+#                        recipe (experts pinned to RAM at boot: slower cold load -- if you set it,
+#                        also raise the Modal memory request). disk = experts streamed from the
+#                        baked artifact file, the ninfer analog of the old --load-mode mmap
+#                        --lazy-mode boot (fastest cold start, some decode cost).
 #   N_CPU_MOE=<n>        any non-zero = EXPERT_RESIDENCY=host (old-config compatibility alias)
 #   EXPERT_CACHE_MIB=<n> --expert-cache-mib (default auto = free VRAM after startup)
 #   NGRAM_RAM=1          --ngram-residency ram: the whole table in RAM (needs 38.15 GiB spare;
@@ -30,7 +33,13 @@ cd /app
 #                        16 rows/token read from the file, page cache warms after start
 #   MMPROJ=off           don't pass --vision (the Vision tower ships INSIDE the .ninfer file;
 #                        there is no separate mmproj download any more)
-#   VISION_CPU=1         vision on CPU (default; = the old --no-mmproj-offload placement). 0 = GPU
+#   VISION_RESIDENCY     resident (default) | overlay -- where the Vision tower lives. WARNING:
+#                        CPU vision does NOT exist for this model. The engine hard-rejects it at
+#                        artifact inspection ("Qwen4-35B-A3B runs its Vision tower on the GPU
+#                        (--vision-residency resident|overlay)"), so llama.cpp's
+#                        --no-mmproj-offload placement (the old VISION_CPU=1 here) has no ninfer
+#                        equivalent and was removed. resident = tower always in VRAM (0.9 GB BF16);
+#                        overlay = engine brings it in for image requests (lower steady VRAM).
 #   LLAMA_ARGS=...       anything else for ninfer-serve, e.g. "--min-p 0.01 --presence-penalty 1.5"
 #                        for loopy quants, or slot tuning like
 #                        "--host-kv-mib 2048 --host-state-slots 2 --device-state-slots 0"
@@ -85,14 +94,29 @@ echo "[boot] ngram table: $T"
 # PORT is where app.py looks for the engine. --model-id must match MODEL_NAME in app.py.
 ARGS=("$M" --ngram-table "$T" --model-id qwen4-35b-a3b --max-context "$CTX")
 [ "${MMPROJ:-on}" != off ] && ARGS+=(--vision)                              # vision tower, inside the artifact
-[ "${MMPROJ:-on}" != off ] && [ "${VISION_CPU:-1}" = "1" ] && ARGS+=(--vision-cpu)
+if [ "${MMPROJ:-on}" != off ]; then                                          # GPU-only for this model:
+  VRES="${VISION_RESIDENCY:-resident}"                                      # the engine rejects --vision-cpu
+  case "$VRES" in                                                           # at artifact inspection
+    resident|overlay) ARGS+=(--vision-residency "$VRES");;
+    *) echo "[boot] VISION_RESIDENCY must be resident|overlay (got '$VRES') -- the engine only runs this model's Vision tower on the GPU"; exit 1;;
+  esac
+fi
 [ "${NGRAM_RAM:-0}" = "1" ] && ARGS+=(--ngram-residency ram)
 RES="${EXPERT_RESIDENCY:-}"; [ "${N_CPU_MOE:-0}" != "0" ] && RES=host
+# Unset + small card: pick a residency that can actually boot. device on a 24 GB card does not
+# fit (see header), so sub-40 GiB cards default to disk (fastest cold start -- the 20 s budget);
+# bigger cards keep the engine default (device, everything on GPU).
+if [ -z "$RES" ]; then
+  VRAM_MIB=0
+  command -v nvidia-smi >/dev/null 2>&1 && VRAM_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -cd '0-9')
+  [ -n "$VRAM_MIB" ] && [ "$VRAM_MIB" -lt 40960 ] && RES=disk
+fi
 case "$RES" in device|host|disk) ARGS+=(--expert-residency "$RES");; esac
 [ -n "${EXPERT_CACHE_MIB:-}" ] && ARGS+=(--expert-cache-mib "$EXPERT_CACHE_MIB")
 [ -n "${KV:-}" ] && ARGS+=(--kv-dtype "$KV")
 ARGS+=(--temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0)  # engine-side fallbacks
 
+echo "[boot] exec: ninfer-serve ${ARGS[*]} --host 127.0.0.1 --port $PORT ${LLAMA_ARGS:-}"  # full command in the log, so a bad flag is visible without shell access
 /opt/ninfer/multi/ninfer-serve "${ARGS[@]}" --host 127.0.0.1 --port "$PORT" ${LLAMA_ARGS:-} &
 LLAMA=$!
 python /app/app.py &
