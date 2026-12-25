@@ -2,7 +2,7 @@
 # Qwen4-35B-A3B on Carnelian, ROCm/HIP, gfx1100 only. Full bake, slim runtime.
 #   docker buildx build --platform linux/amd64 -f Dockerfile.rocm --build-arg REF=rx7900xtx \
 #     -t ghcr.io/wabinab/qwen4-35b:carnelian-rocm-v0.1 --push .
-ARG ROCM_TAG=10.2-complete
+ARG ROCM_TAG=10.2-full
 
 # ---------- stage 1: compile on AMD's ROCm image ----------
 FROM rocm/dev-ubuntu-24.04:${ROCM_TAG} AS build
