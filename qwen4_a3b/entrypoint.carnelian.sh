@@ -19,9 +19,13 @@ API=$!
 
 # Model is baked. Only join the pieces (GHCR layer limit), once per container disk.
 if [ ! -f $M/.joined ]; then
+  echo "[boot] joining model pieces (about 31 GB)"
+  SECONDS=0
   cat /parts/p*/trunk.* > $TRUNK
+  echo "[boot] trunk done after ${SECONDS}s, joining ple"
   cat /parts/p*/ple.* > $PLE
   touch $M/.joined
+  echo "[boot] join done after ${SECONDS}s"
 fi
 
 # Vision on the CPU, as in the Dioptase "Vision" section: the picture reader is
