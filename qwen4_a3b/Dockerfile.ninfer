@@ -1,0 +1,60 @@
+# syntax=docker/dockerfile:1
+# Qwen4-35B-A3B (WaveCut NInfer-all v3 artifact) on NInfer-all, for the MODAL deployment
+# (qwen4_35b_ninfer.py). Independent project folder -- not the Salad one.
+#
+#   # IQ4_XS baked (21.6 GB artifact; image ~= the llama.cpp one, ~25 GB):
+#   docker buildx build -f Dockerfile.ninfer -t ghcr.io/wabinab/qwen4:ninfer-cuda-iq4xs-v0.1 --push .
+#
+#   # Q4_K_M baked (23.11 GiB artifact) for the VARIANT=q4km deploy:
+#   docker buildx build -f Dockerfile.ninfer --build-arg QUANT=UD-Q4_K_M \
+#     -t ghcr.io/wabinab/qwen4:ninfer-cuda-q4km-v0.1 --push .
+#
+# The n-gram table is NOT baked: the .ninfer artifact does not contain it (the GGUF carried it as
+# shard 2; ninfer publishes it separately). It is mounted from a modal.Volume at /ngram-table and
+# populated once with `modal run qwen4_35b_ninfer.py::populate` (BF16 38.15 GiB recommended; the
+# engine reads 16 rows/token off it, so it costs disk, not GPU memory). To bake a table instead:
+#   --build-arg TABLE=BF16     (image grows by 38.15 GiB; the volume is the default path)
+#
+# The engine base adds GBs, not tens of GBs; no model download happens at boot (Modal sets
+# HF_HUB_OFFLINE=1 and the entrypoint skips the hf sync).
+ARG CUDA_TAG=cuda13.4
+FROM ghcr.io/iamwavecut/ninfer-all:${CUDA_TAG}
+
+# Assumes the base is Debian/Ubuntu-based. If apt is missing, this is the line that fails.
+# (libgomp1/libcurl4t64/libssl3t64 were llama-server runtime deps; the ninfer-all base ships
+#  its own runtime.)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
+ && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
+ && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
+    fastapi uvicorn openai httpx requests claw-compactor cryptography huggingface_hub
+
+# Baked artifact (last big layer). QUANT selects repo+file:
+#   WaveCut/Qwen4-35B-A3B-${QUANT}-NInfer-all / Qwen4-35B-A3B-${QUANT}-ninfer-v3.ninfer
+# Verified to exist: UD-IQ4_XS (21.6 GB), UD-Q4_K_M (23.11 GiB), Q8_0. Ninfer has no UD-IQ3_XXS
+# artifact (only GSQ-RCO-IQ3_XXS-Uncensored-NInfer-all, a different recipe).
+ARG QUANT=UD-IQ4_XS
+ARG TABLE=
+RUN if [ -n "$QUANT" ]; then mkdir -p /models \
+ && curl -fL --retry 5 --retry-delay 5 -o "/models/Qwen4-35B-A3B-${QUANT}-ninfer-v3.ninfer" \
+      "https://huggingface.co/WaveCut/Qwen4-35B-A3B-${QUANT}-NInfer-all/resolve/main/Qwen4-35B-A3B-${QUANT}-ninfer-v3.ninfer"; fi
+RUN if [ -n "$TABLE" ]; then mkdir -p /models \
+ && curl -fL --retry 5 --retry-delay 5 -o "/models/Qwen4-35B-A3B-ngram-table-${TABLE}-ninfer-v3.ninfer" \
+      "https://huggingface.co/WaveCut/Qwen4-35B-A3B-ngram-table-NInfer-all/resolve/main/Qwen4-35B-A3B-ngram-table-${TABLE}-ninfer-v3.ninfer"; fi
+
+# PORT is the engine port app.py reads to find it (the app itself listens on 8000).
+# CTX kept from the llama.cpp image; the model's native context is 1,048,576 so 131072 is safe.
+# TABLE_DIR is where entrypoint.sh looks for the n-gram table first (Modal overrides it to
+# /ngram-table for the volume mount).
+ARG CTX=131072
+ENV PATH=/venv/bin:/opt/ninfer/multi:$PATH PORT=8081 CTX=${CTX} TABLE=BF16 TABLE_DIR=/models
+
+WORKDIR /app
+COPY app.py /app/app.py
+COPY entrypoint.ninfer.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+ENTRYPOINT ["/app/entrypoint.sh"]
