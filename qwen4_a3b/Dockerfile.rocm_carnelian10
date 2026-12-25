@@ -1,0 +1,157 @@
+# syntax=docker/dockerfile:1
+# Qwen4-35B-A3B on Carnelian, ROCm/HIP, gfx1100 only. Full bake, slim runtime.
+#   docker buildx build --platform linux/amd64 -f Dockerfile.rocm --build-arg REF=rx7900xtx \
+#     -t ghcr.io/wabinab/qwen4-35b:carnelian-rocm-v0.5 --push .
+# v0.5 = Option B: ROCm 10.2 with a matching DXG bridge baked in. Salad's host copy
+# (/opt/rocm-host) is 7.x-era: a 10.x runtime asks it for hsaKmtSetPersistingCacheSize,
+# gets nothing, and dies ("GetExportAddress failed ... undefined symbol"). The dxg
+# stage below extracts the 10.2 bridge from AMD's nightly Python wheel; the entrypoint
+# puts it ahead of Salad's copy ONLY when the container itself is 10.x - on 7.2.4 the
+# host copy matches and must win (that is the proven v0.2/v0.4 pairing).
+# Test the wheel fetch alone first (minutes, no full bake):
+#   docker buildx build --platform linux/amd64 -f Dockerfile.rocm --target dxg .
+# If pip cannot resolve the pin, list the current nightlies and re-pin:
+#   pip index versions rocm-sdk-core --index-url https://nightly.repo.amd.com/rocm/whl-next/
+# Known risks: nightly bridge vs Salad's Windows driver (ioctl ABI); a runtime-dlopen'd
+# lib missing from the slim stage (the entrypoint now prints rocminfo's loader error,
+# so it will show by name); WSL2 reports a ~30-45% decode regression on ROCm 10.1+ on
+# some cards - compare the same prompt on v0.4 vs v0.5 before keeping 10.2.
+# Option A (plain 7.2.4, proven) = same file with ROCM_TAG=7.2.4-complete; /opt/dxg is
+# then baked but unused, and the entrypoint keeps the host bridge.
+ARG ROCM_TAG=10.2.0-full
+
+# ---------- stage 1: compile on AMD's ROCm image ----------
+FROM rocm/dev-ubuntu-24.04:${ROCM_TAG} AS build
+ARG REPO=https://github.com/android-imdad/Carnelian
+ARG REF
+ARG JOBS=8
+ARG GPU_TARGETS="gfx1100"
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git cmake ninja-build build-essential ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+RUN test -n "$REF" && git clone --depth 1 --branch "$REF" "$REPO" /src
+WORKDIR /src
+RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+    cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_HIP=ON \
+                -DCMAKE_HIP_ARCHITECTURES="${GPU_TARGETS}" -DCMAKE_PREFIX_PATH="$(hipconfig -R)" \
+                "-DCMAKE_HIP_FLAGS=-DSTRATA_HIP_EXP_LAYOUTS -DSTRATA_HIP_MMVQ_IL" \
+                && cmake --build build --target strata -j${JOBS}
+# Picture reader, CPU only.
+RUN cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+ && cmake --build build-vision --target strata-vision -j${JOBS}
+# Split what the binaries link: AMD libs get copied, everything else becomes an apt package list.
+RUN set -eux; mkdir -p bin /rocm-rt/lib /rocm-rt/bin; \
+    cp build/strata bin/; cp "$(find build-vision -type f -name strata-vision | head -1)" bin/; \
+    find build build-vision -name '*.so*' -exec cp -a {} bin/ \; ; \
+    LD_LIBRARY_PATH=/src/bin:/opt/rocm/lib ldd bin/* /opt/rocm/bin/rocminfo 2>/dev/null \
+      | awk '/=> \//{print $3}' | sort -u > /libs.txt; \
+    grep '^/opt/rocm' /libs.txt | xargs -I{} cp -L {} /rocm-rt/lib/; \
+    grep -v -e '^/opt' -e '^/src' /libs.txt | xargs -n1 realpath | xargs dpkg -S 2>/dev/null \
+      | cut -d: -f1 | sort -u > /runtime-pkgs.txt; \
+    cp -a /opt/rocm/lib/rocblas /rocm-rt/lib/; \
+    if [ -d /opt/rocm/lib/hipblaslt ]; then cp -a /opt/rocm/lib/hipblaslt /rocm-rt/lib/; fi; \
+    cp /opt/rocm/bin/rocminfo /rocm-rt/bin/; \
+    find /rocm-rt/lib/rocblas /rocm-rt/lib/hipblaslt -type f -name '*gfx*' ! -name '*gfx1100*' -delete 2>/dev/null || true; \
+    rm -rf .git build build-vision; \
+    cat /runtime-pkgs.txt; du -sh /rocm-rt/lib/* | sort -h | tail
+# Container ROCm version stamp for the entrypoint's bridge selection. Cheap layer,
+# appended after the big build so the expensive compile stays cached.
+ARG ROCM_TAG
+RUN echo "${ROCM_TAG%%-*}" > /rocm-rt/.rocm-version
+
+# ---------- stage 2: download and pack the model ----------
+FROM ubuntu:24.04 AS model
+ARG QUANT=UD-IQ4_XS
+ARG WITH_MMPROJ=1
+COPY --from=build /src/terminal/requirements.txt /tmp/carnelian-requirements.txt
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
+ && python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r /tmp/carnelian-requirements.txt huggingface_hub
+COPY --from=build /src/terminal /src/terminal
+# Optional: --secret id=HF_TOKEN,env=HF_TOKEN
+RUN --mount=type=secret,id=HF_TOKEN,env=HF_TOKEN <<EOT
+set -eux
+export PATH=/venv/bin:$PATH
+T=/src/terminal/tools M=/models D=/tmp/dl
+mkdir -p $M/rest /parts
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "${QUANT}/*" --local-dir $D
+if [ "$WITH_MMPROJ" = 1 ]; then hf download unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf --local-dir $M/rest; fi
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors --local-dir $D/df2
+python $T/qwen4_split_gguf.py --gguf $D/${QUANT}/*-00001-of-*.gguf --out $M/trunk40.gguf
+rm $D/${QUANT}/*-00001-of-*.gguf
+python $T/iq_pack.py --gguf $M/trunk40.gguf --compat-bf16 --out $M/pack
+python $T/qwen4_neutral_profile.py $M/rest/profile.bin
+python $T/dflash2_pack.py $D/df2/model.safetensors $D/df2/config.json $M/rest/df2.pack
+mv $M/pack $M/rest/pack
+# GHCR: keep every layer small. 4 GiB pieces, one directory (= one layer) each.
+split -b 4G $D/${QUANT}/*-00002-of-*.gguf /parts/ple. ; rm -r $D
+split -b 4G $M/trunk40.gguf /parts/trunk. ; rm $M/trunk40.gguf
+i=0; for f in /parts/*.*; do mkdir /parts/p$i; mv $f /parts/p$i/; i=$((i+1)); done
+test $i -le 10
+for n in 0 1 2 3 4 5 6 7 8 9; do mkdir -p /parts/p$n; done
+# The pack was built against /models/pack, so keep that path working.
+ln -s rest/pack $M/pack
+EOT
+
+# ---------- matching WSL GPU bridge for a 10.x runtime (baked but unused on 7.2.4) ----------
+FROM ubuntu:24.04 AS dxg
+ARG ROCDXG_WHEEL=rocm-sdk-core==10.2.0a20261022
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
+ && python3 -m venv /v \
+ && /v/bin/pip download --no-deps --index-url https://nightly.repo.amd.com/rocm/whl-next/ "$ROCDXG_WHEEL" -d /w \
+ && /v/bin/python -m zipfile -e "$(ls /w/*.whl | head -1)" /x \
+ && mkdir -p /opt/dxg \
+ && cp "$(find /x -type f -name 'librocdxg.so*' | head -1)" /opt/dxg/librocdxg.so.1 \
+ && ln -s librocdxg.so.1 /opt/dxg/librocdxg.so \
+ && grep -q hsaKmtSetPersistingCacheSize /opt/dxg/librocdxg.so.1 \
+ && { grep -q hsaKmtGetDefaultHostGpu /opt/dxg/librocdxg.so.1 \
+      || echo '[dxg] WARNING: hsaKmtGetDefaultHostGpu not in this wheel'; }
+
+# ---------- stage 3: slim runtime ----------
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv curl ca-certificates libgomp1 libcurl4t64 libssl3t64 \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
+ && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
+ && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
+COPY --from=build /src/terminal/requirements.txt /tmp/carnelian-requirements.txt
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
+    -r /tmp/carnelian-requirements.txt numpy fastapi uvicorn openai httpx requests claw-compactor cryptography huggingface_hub \
+        && /venv/bin/python -c "import jinja2, yaml, PIL, psutil, zstandard, regex"
+
+# Distro libs the binaries link (list from stage 1), then AMD's runtime libs and rocminfo.
+COPY --from=build /runtime-pkgs.txt /tmp/runtime-pkgs.txt
+RUN apt-get update && xargs -a /tmp/runtime-pkgs.txt apt-get install -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/* /tmp/runtime-pkgs.txt
+COPY --from=build /rocm-rt/ /opt/rocm/
+
+ENV LD_LIBRARY_PATH=/opt/carnelian/bin:/opt/rocm/lib PATH=/venv/bin:/opt/rocm/bin:$PATH \
+    PORT=8081 CTX=131072 KV=int8
+
+COPY --from=build /src /opt/carnelian
+RUN if ldd /opt/carnelian/bin/* | grep 'not found'; then echo MISSING LIBS; exit 1; fi
+
+COPY --from=model /models/ /models/
+COPY --from=model /parts/p0 /parts/p0
+COPY --from=model /parts/p1 /parts/p1
+COPY --from=model /parts/p2 /parts/p2
+COPY --from=model /parts/p3 /parts/p3
+COPY --from=model /parts/p4 /parts/p4
+COPY --from=model /parts/p5 /parts/p5
+COPY --from=model /parts/p6 /parts/p6
+COPY --from=model /parts/p7 /parts/p7
+COPY --from=model /parts/p8 /parts/p8
+COPY --from=model /parts/p9 /parts/p9
+# Matching DXG bridge for 10.x runtimes; the entrypoint only puts it first on ROCm 10.
+COPY --from=dxg /opt/dxg /opt/dxg
+
+# Debug tools, after the model layers so those stay cached.
+RUN apt-get update && apt-get install -y --no-install-recommends htop && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY app_carnelian.py /app/app.py
+COPY entrypoint.carnelian10.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+ENTRYPOINT ["/app/entrypoint.sh"]
