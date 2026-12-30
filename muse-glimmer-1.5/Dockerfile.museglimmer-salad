@@ -1,0 +1,160 @@
+# syntax=docker/dockerfile:1
+# Muse-Glimmer-1.5-30B (basalt engine) for the SALAD track -- RTX 5060 Ti (16 GB).
+# Salad sibling of Dockerfile.basalt-salad (Qwen4-35B-A3B): same engine install path, same
+# app.py (the Salad one verbatim -- [SALAD_BROKEN_STREAM] + [RESUMABLE_STREAM] included).
+#
+#   docker buildx build -f Dockerfile.museglimmer-salad \
+#     -t ghcr.io/wabinab/muse-glimmer:basalt-salad-stq300-v0.1 --push .
+#
+#   # escape hatch -- the 12 GB tier (more VRAM headroom, lower quality):
+#   docker buildx build -f Dockerfile.museglimmer-salad --build-arg PACK=stq12 ...
+#
+# THE MODEL IS DENSE (30B, 52 layers, 6,656 wide -- no routed experts), which changes
+# everything about the memory story versus the Qwen4 Salad build:
+#   * No expert tiering, no RAM copy, no --expert-cache: weights fit VRAM or the pack is
+#     wrong for the card. The guide's own tier table does the picking:
+#       3.50bpw-Attn4.00 -> 24 GB (or 1x16 GB with --spec 0, per the guide)
+#       3.00bpw-Attn3.50 -> 16 GB all-in (+drafter +vision +128K KV)   <-- THIS BUILD
+#       2.50bpw-Attn3.00 -> 12 GB text+128K / 16 GB all-in + 256K
+#       2.00bpw-Attn2.50 -> 12 GB all-in
+#   * No PLE / n-gram table in the pack -> no --ple-io anywhere (grep the Qwen4 files for
+#     it -- deliberately absent here, along with EXPERT_CACHE).
+#   * KV is tiny: only 13 of 52 layers are global-attention; the 39 sliding-window layers
+#     keep 4,096 rings, so long context is nearly free. int8 = 6.9 KiB/position ->
+#     131072 ctx = 0.88 GiB; nvfp4 = 3.7 KiB/position (global layers only; rings stay
+#     fp16 under nvfp4).
+#   * VRAM budget on a clean 16 GB card (the 3.00bpw tier): weights 10.47 GiB + drafter
+#     1.74 + KV 0.88 (int8 @131K) + reserve 0.3 = ~13.4 GiB of ~15.6 usable -- fits with
+#     ~2 GiB spare; display-attached nodes lose a few hundred MB and still fit.
+#   * Vision (ViT-G/14, 1.61 GiB) stages in PINNED HOST RAM with zero idle VRAM --
+#     'dynamic' is the only mode, so it never competes with the VRAM budget above.
+#
+# PACK table (florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt unless noted):
+#   stq16 (default)  STQ 3.00bpw MLP / 3.50 attention -- 14.88 GB -- the 16 GB tier
+#   stq24            STQ 3.50bpw / 4.00 -- 16.45 GB -- the 24 GB tier: on a 16 GB card only
+#                    with SPEC=0 (the guide's own note); do not bake for normal serving
+#   stq12            STQ 2.50bpw / 3.00 -- 13.31 GB -- the 12 GB tier (fits 16 GB with room)
+#   stq8             STQ 2.00bpw / 2.50 -- 11.74 GB -- 12 GB all-in (lowest quality)
+#   nvfp4            jesdga/Muse-Glimmer-1.5-Basalt -- 19.31 GB -- does NOT fit a 16 GB
+#                    card with the drafter (14.6 GiB weights + 1.74 GiB drafter); pack-less
+#                    build + boot download only, and only worth it for a --spec 0 ablation.
+# Quality ruler (guide, --kv int8): NVFP4 KLD 0.0493 / top-1 93.09; MXFP8 0.0084 / 97.19
+# (not yet published on HF). Per-tier STQ KLDs live in the STQ pack's README.
+#
+# Image size: 14.88 GB raw pack -> ~17 GB compressed pull -- trivially under the 35 GB
+# Salad limit. Engine install path: the OFFICIAL v0.11.0 archive + uv sync (identical to
+# Dockerfile.basalt-salad; no GPU needed at build). Driver R580+ (580.95.05 Linux minimum;
+# 615.00-615.71.08 loops every reply) -- the entrypoint gates on it at boot, since Salad
+# only guarantees CUDA 12.8+ (R570) across the fleet.
+#
+# SUGGESTED SALAD GROUP SETTINGS:
+#   memory 16384          committed host RAM is ~6-7 GiB (engine ~1.5 + vision pinned 1.61
+#                         + conv cache 2 + checkpoint pool 2) -- 16 GiB rent fits with ~10
+#                         GiB slack, and by your own availability numbers that is the ~90-
+#                         machine tier instead of ~30. Raise only if you raise the pools.
+#   port 8000             the app (gateway target); PORT=8081 stays the internal engine.
+#   concurrency 1         app.py is single-slot (it cancels leftover generations).
+#   storage 50 GB         image unpacks to ~20 GiB + /data -- fine as deployed today.
+#   MODEL_NAME            app.py must ship MODEL_NAME = 'muse-glimmer-1.5' (or set the
+#                         ALIAS env to whatever MODEL_NAME you kept -- they must match;
+#                         the pack's own API name is 'Muse-Glimmer-1.5-30B').
+
+ARG CUDA_TAG=13.4.3
+FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
+
+# The base already carries cuBLAS 13 (the one CUDA library the engine loads); FFmpeg shared
+# libs are loaded at run time for video input (images don't need them).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv curl ca-certificates \
+    libavcodec60 libavformat60 libavutil58 libswscale7 \
+ && rm -rf /var/lib/apt/lists/*
+
+# uv makes the server venv from the archive's uv.lock (docs/platforms.md install path).
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+ARG BASALT_VERSION=0.11.0
+# Pinned to the current release; bump by build-arg when a release notes it.
+RUN curl -fL --retry 5 --retry-delay 5 \
+      "https://github.com/jesdga95/basalt/releases/download/v${BASALT_VERSION}/basalt-v${BASALT_VERSION}-linux-x64.tar.gz" \
+      -o /tmp/basalt.tar.gz \
+ && mkdir -p /opt && tar -xzf /tmp/basalt.tar.gz -C /opt && rm /tmp/basalt.tar.gz \
+ && mv /opt/basalt-v${BASALT_VERSION}-linux-x64 /opt/basalt
+
+# The server venv at the archive's top directory -- bin/basalt serve uses it when it is
+# there. System python3 (3.12) only: the venv's scripts name the interpreter absolutely.
+RUN cd /opt/basalt \
+ && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
+    uv sync --frozen \
+ && python3 -m compileall -q -j 0 --invalidation-mode unchecked-hash \
+      /opt/basalt/serve /opt/basalt/tools /opt/basalt/.venv/lib \
+ && .venv/bin/python -c "import serve.doctor" \
+ && test -x /opt/basalt/bin/basalt \
+ && /opt/basalt/bin/basalt --help > /dev/null
+
+# Baked pack (last big layer). PACK selects repo+file; entrypoint.museglimmer-salad.sh
+# carries the same table for the pack-less boot-download path.
+ARG PACK=stq16
+RUN set -eux; mkdir -p /models; \
+    case "$PACK" in \
+      stq16) REPO=florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt; FILE=Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt;; \
+      stq24) REPO=florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt; FILE=Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt;; \
+      stq12) REPO=florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt; FILE=Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt;; \
+      stq8)  REPO=florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt; FILE=Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt;; \
+      nvfp4) REPO=jesdga/Muse-Glimmer-1.5-Basalt;                 FILE=Muse-Glimmer-1.5-30B-NVFP4.basalt;; \
+      *) echo "unknown PACK '$PACK' (stq16|stq24|stq12|stq8|nvfp4)"; exit 1;; \
+    esac; \
+    curl -fL --retry 5 --retry-delay 5 -o "/models/$FILE" "https://huggingface.co/$REPO/resolve/main/$FILE"
+
+# App deps (fastapi/uvicorn/openai/httpx/requests/cryptography/huggingface_hub +
+# claw-compactor), same list as the Qwen4 Salad basalt image -- in their own /venv so the
+# engine's pinned .venv stays exactly what uv.lock built.
+RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
+    fastapi uvicorn openai httpx requests cryptography huggingface_hub claw-compactor \
+ && curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
+ && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
+ && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
+
+# Defaults re-tuned for the 16 GB card. Every one is a deploy-time knob (Salad image_env),
+# nothing needs a rebuild -- the entrypoint documents each and passes it through:
+#   PORT=8081              engine port app.py reads; the app itself listens on 8000 and
+#                          that is the port the Salad gateway must be pointed at.
+#   CTX=131072             the 3.00bpw tier's design point ("16 GB all-in + 128K KV").
+#                          int8 KV is 6.9 KiB/position -> 0.88 GiB at 131072. 262144
+#                          (1.76 GiB) also fits this tier per the guide's 2.50bpw line --
+#                          try it by env flip; --fit-max-tokens clamps output either way.
+#   KV=int8                the guide's serving default. nvfp4 KV (3.7 KiB/position ->
+#                          0.47 GiB @131K) is the opt-in; rings stay fp16 under nvfp4.
+#   VISION=dynamic         the ONLY mode for this arch -- the ViT-G/14 tower (1.61 GiB)
+#                          stages in pinned host RAM, zero idle VRAM; it never competes
+#                          with the VRAM budget. Video 2 fps max 600 frames (FFmpeg baked).
+#   SPEC=16                the pack's DFlash 2 drafter drafts 16 tokens per pass; the
+#                          guide's serve lines all use --spec 16. Acceptance is
+#                          content-type-dependent (guide, RTX 5090 @ int8: 22% conversation
+#                          / 97% structured / 13% prose -> 292/999/199 tok/s drafted vs
+#                          ~90 undrafted) -- expect very different effective rates per
+#                          traffic mix on a 448 GB/s card; 'dl' is the metric to watch.
+#   CONV_CACHE_MIB=2048    parks ~2 conversations of 131K int8 KV (0.88 GiB each) so a
+#                          follow-up turn skips the re-prefill.
+#   CHECKPOINT_POOL_MIB=2048   two 131K int8 checkpoints fit exactly; the docs' rule when
+#                          sizing: keep room for at least two checkpoints.
+#   PROMPT_CACHE=2         checkpoint count matched to the pool (upstream default 6).
+#   VRAM_RESERVE_MIB=300   docs' small-card value; also the pin for Salad's
+#                          display-attached cards, whose VRAM "moves between starts".
+ENV PATH=/venv/bin:/opt/basalt/bin:$PATH \
+    PORT=8081 ALIAS=muse-glimmer-1.5 PACK=stq16 \
+    CTX=131072 KV=int8 VISION=dynamic SPEC=16 \
+    CONV_CACHE_MIB=2048 CHECKPOINT_POOL_MIB=2048 PROMPT_CACHE=2 \
+    VRAM_RESERVE_MIB=300 \
+    HOME=/data PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+
+# Writable HOME for the engine's per-model folder (~/.cache/basalt: engine log, and the
+# conversation disk tier if it is ever turned on). Container runs as root on Salad.
+RUN mkdir -p /data /models
+
+WORKDIR /app
+COPY app.py /app/app.py
+COPY entrypoint.museglimmer-salad.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+# 8000 = the app (point the Salad gateway's listen port here); 8081 = the engine (internal).
+EXPOSE 8000 8081
+ENTRYPOINT ["/app/entrypoint.sh"]
