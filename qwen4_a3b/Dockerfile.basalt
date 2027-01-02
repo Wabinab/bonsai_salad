@@ -10,6 +10,10 @@
 #   modal run qwen4_35b_basalt.py::populate        # once: NVFP4 + STQ 4.0 bpw v4 into the Volume (~62 GiB)
 #   modal deploy qwen4_35b_basalt.py
 #
+#   # fast path later -- bake one pack per image tag and point IMAGE at it (BAKE_PACK below):
+#   # docker buildx build -f Dockerfile.basalt --build-arg BAKE_PACK=NVFP4 \
+#   #   -t ghcr.io/wabinab/qwen4-35b:basalt-cuda-baked-nvfp4-v0.2 --push .
+#
 # Engine install path: the OFFICIAL release archive (basalt-v0.12.0-linux-x64.tar.gz:
 # bin/ serve/ tools/ data/ docs/ + pyproject.toml + uv.lock), with the server venv made by
 # `uv sync` against the archive's own uv.lock (docs/platforms.md). No GPU is needed at build
@@ -19,10 +23,12 @@
 # runs on 0.11.0+ anyway (the lower v4 tiers need a post-0.12.0 build). Bump BASALT_VERSION
 # when the next archive is published.
 #
-# Volume trade-off (why this is opt-in in the Modal script): Modal documents Volumes at
-# "up to 2.5 GB/s", so a 34 GB pack reads in >= ~14 s against the ~2-4 s the baked layer took
-# from the host's page cache. entrypoint.basalt.sh has PACK_PRECOPY=1 to pull the pack into
-# /dev/shm with parallel readers first; compare the "[server] loading model weights" line.
+# Volume trade-off (measured with this image): a Volume is a network filesystem. The start read
+# the pack in 15.9 s (NVFP4) / 18.2 s (STQ4) from the mount against 10.1-10.2 s from local
+# storage, and the --gpu-plan dry run's small header reads took 5.1-10.8 s against 0.55 s. An
+# 8-reader pre-copy into /dev/shm (entrypoint.basalt.sh PACK_PRECOPY=1) got 2.13 GB/s and made
+# the start slower (16.2 s up front), so it stays off. With the pack local the start measured
+# 14.1 s from exec to gate: for the fast path, bake the chosen pack into the image again.
 
 ARG CUDA_TAG=13.4.3
 FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
@@ -64,6 +70,25 @@ RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
  && curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
  && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
  && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
+
+# Optional bake, one pack per image tag: --build-arg BAKE_PACK=NVFP4|STQ4 bakes that pack into
+# /opt/packs (empty, the default, stays packless -- the packs then come from the modal.Volume).
+# entrypoint.basalt.sh prefers /opt/packs over the Volume mount, so the same image runs with or
+# without the Volume attached, and the baked copy shadows the Volume's copy of the same file.
+# Measured basis for baking: a local pack loaded in 10.1-10.2 s against 15.9-18.2 s off the
+# mount, and the start was 13.8-14.1 s from exec to gate with the pack local.
+ARG BAKE_PACK=
+RUN mkdir -p /opt/packs \
+ && case "$BAKE_PACK" in \
+      "")    : ;; \
+      NVFP4) curl -fL --retry 5 --retry-delay 5 -o /opt/packs/Qwen4-35B-A3B-NVFP4.basalt \
+               "https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/resolve/main/Qwen4-35B-A3B-NVFP4.basalt" \
+             && [ "$(stat -c%s /opt/packs/Qwen4-35B-A3B-NVFP4.basalt)" = 34384266513 ] ;; \
+      STQ4)  curl -fL --retry 5 --retry-delay 5 -o /opt/packs/Qwen4-35B-A3B-STQ-4.000bpw-24GB-v4.basalt \
+               "https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt/resolve/main/Qwen4-35B-A3B-STQ-4.000bpw-24GB-v4.basalt" \
+             && [ "$(stat -c%s /opt/packs/Qwen4-35B-A3B-STQ-4.000bpw-24GB-v4.basalt)" = 32526190143 ] ;; \
+      *)     echo "BAKE_PACK must be empty, NVFP4 or STQ4 (got '$BAKE_PACK')" >&2; exit 1 ;; \
+    esac
 
 # PORT is the engine port app.py reads (the app itself listens on 8000).
 # MODELS_DIR: where qwen4_35b_basalt.py mounts the Volume. PACK: the pack a container loads

@@ -12,12 +12,15 @@ cd /app
 #                         'STQ4'   -> Qwen4-35B-A3B-STQ-4.000bpw-24GB-v4.basalt (30.29 GiB, florian862-art)
 #                         or any exact .basalt file name present in the Volume
 #   PACK_PRECOPY=1        copy the pack Volume -> PRECOPY_DIR (/dev/shm/packs, i.e. RAM) with
-#                         PRECOPY_THREADS (8) parallel readers before the engine opens it. The
-#                         engine then reads from RAM; the copy line prints the Volume's GB/s.
-#                         Costs the pack size in RAM on top of the PLE table + expert copy.
+#                         PRECOPY_THREADS (8) parallel readers before the engine opens it, and
+#                         the copy line prints the Volume's GB/s. MEASURED: slower end to end --
+#                         2.13 GB/s (34.4 GB in 16.2 s) paid up front, 30.3 s boot to gate against
+#                         22.4-27.8 s letting the engine read the mount (its loader overlaps the
+#                         reads with placement). Leave off. Costs the pack size in RAM too.
 #   GPU_PLAN=1            print the engine's placement dry run (--gpu-plan: the memory section
 #                         with what lands on the card and in RAM, no weights read) at boot, then
-#                         serve as usual. Adds a few seconds; for a look, not for every start
+#                         serve as usual. MEASURED: 5.1-10.8 s from the Volume mount (small header
+#                         reads), 0.55 s from a local pack. For a look, never in a timed start
 #   CTX=262144            --max-context. Engine default is 8192, so it is ALWAYS passed.
 #   KV=int8               --kv: fp16 (upstream default) | int8 (docs-recommended, halves VRAM)
 #                         | nvfp4 (opt-in; the pack authors advise against it) | k8v4/k8v5 (unmeasured)
@@ -32,18 +35,21 @@ cd /app
 #   REPRO=1               --reproducible: the start's measured decisions use fixed costs instead --
 #                         the expert split plans with the link rate the driver reports instead of a
 #                         probe, the prompt split keeps its first cut, the CPU pool uses its prior
-#                         cost. This is the documented switch for the start's measurements, which
-#                         fill the "planning weight allocation" gap (15.3 s in the measured start);
-#                         how much of that gap it removes is unmeasured here. Cost per
-#                         docs/configuration/placement.md: adaptive expert copies no longer overlap
-#                         decode and some overlap paths are unused -- compare tg= on the same request
+#                         cost. MEASURED: no startup gain (planning 2.4 s without it, 2.0 s with
+#                         it) and decode 487-559 t/s against 504-590 t/s without, inside the noise
+#                         of sampled outputs. Cost per docs/configuration/placement.md: adaptive
+#                         expert copies no longer overlap decode and some overlap paths are unused
 #   MMAP_EXPERTS=1        --mmap-experts: a file mapping instead of the RAM copy of the experts
-#                         (removes the "placed ram 11.8GiB" step). Works from basalt 0.12.0; the
-#                         first rounds after a start run slower while pages fault in
+#                         (skips the "placed ram" step: 3.5-4.2 s of the load in the measured
+#                         starts). Works from basalt 0.12.0; the first rounds after a start run
+#                         slower while pages fault in. Unmeasured here
 #   EXPERT_CACHE          --expert-cache auto|count: expert blobs kept in VRAM. auto = what fits
 #                         after weights, session and reserve; a count is honoured exactly or the
 #                         start is refused (never trimmed). 10240 = every expert (40 layers x 256).
-#                         The dynamic vision encoder borrows cache slots, so test an image request
+#                         MEASURED with 10240: the "planning weight allocation" gap fell from 15.3 s
+#                         (auto, basalt 0.11.0) to 2.0-2.4 s (one slow Volume run: 8.9 s); the
+#                         plan reports verdict "fits" on the 96 GB card. The dynamic vision
+#                         encoder borrows cache slots, so test an image request under it
 #   RESIDENT_BUDGET_GIB   --resident-budget-gib N: at most N GiB of experts in RAM, hottest first
 #                         (auto = free RAM above the floor, capped by the experts the card lacks)
 #   DRAFTER               --drafter dmtp|dflash2|mtp. Unset = pack default (this pack: DFlash 2)
@@ -78,18 +84,29 @@ case "${PACK:-NVFP4}" in
   *)     MODEL="${PACK:-NVFP4}" ;;        # an exact file name in the Volume
 esac
 
-SRC="$MODELS_DIR/$MODEL"
-[ -f "$SRC" ] || {
-  echo "[boot] no pack at $SRC (PACK=${PACK:-NVFP4}). Fill the Volume once:"
-  echo "[boot]   modal run qwen4_35b_basalt.py::populate"
+# Pack lookup: a baked pack (/opt/packs, Dockerfile --build-arg BAKE_PACK=...) wins over the
+# Volume mount, so the same image serves baked or Volume-packed; the file name is the same in
+# both places, and the baked copy shadows the Volume's copy of the same file.
+SRC=""
+for d in /opt/packs "$MODELS_DIR"; do
+  [ -f "$d/$MODEL" ] && { SRC="$d/$MODEL"; break; }
+done
+[ -n "$SRC" ] || {
+  echo "[boot] no pack '$MODEL' (PACK=${PACK:-NVFP4}) in /opt/packs or $MODELS_DIR."
+  echo "[boot]   Volume: modal run qwen4_35b_basalt.py::populate"
+  echo "[boot]   baked:  docker buildx build --build-arg BAKE_PACK=NVFP4|STQ4 (Dockerfile.basalt)"
   exit 1
 }
 echo "[boot] pack: $SRC"
 
 # Optional: stage the pack in RAM with parallel readers, so the engine (and its mmap of the
-# n-gram table) never touches the Volume mount. Prints the Volume's read rate.
+# n-gram table) never touches the Volume mount. Prints the Volume's read rate. Measured slower
+# end to end than reading the mount directly (see PACK_PRECOPY above); off by default.
 M="$SRC"
-if [ "${PACK_PRECOPY:-0}" = "1" ]; then
+FROM_VOLUME=0; case "$SRC" in "$MODELS_DIR"/*) FROM_VOLUME=1 ;; esac
+if [ "${PACK_PRECOPY:-0}" = "1" ] && [ "$FROM_VOLUME" = "0" ]; then
+  echo "[boot] precopy: skipped, $SRC is baked in the image (local disk already)"
+elif [ "${PACK_PRECOPY:-0}" = "1" ]; then
   DST_DIR="${PRECOPY_DIR:-/dev/shm/packs}"
   mkdir -p "$DST_DIR"
   M="$DST_DIR/$MODEL"
