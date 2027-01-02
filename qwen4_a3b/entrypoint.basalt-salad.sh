@@ -71,6 +71,18 @@ cd /app
 #   EXPERT_CACHE         --expert-cache auto|count. Unset = auto (what fits after weights,
 #                        session and reserve) -- right for this card; the count pin is the
 #                        ablation knob.
+#   MMAP_EXPERTS=1       --mmap-experts. UNTESTED ON THIS NODE CLASS -- unlike the Modal image
+#                        (where every expert already fits in VRAM and this only changes how
+#                        weights get staged in at load), here most experts run on the CPU pool
+#                        every token. The config reference says the *normal* path
+#                        (`resident-experts`: a page-locked RAM copy for the CPU pool) falls
+#                        back to a plain file mapping only when RAM is short -- this flag
+#                        forces that fallback on always. Plausible win if you're RAM-bound
+#                        (you are, at ~20 GB borrowable), plausible cost if a shared node
+#                        evicts the mapped pages mid-decode (page faults during generation,
+#                        not just at boot, unlike the Modal case). Measure before trusting it:
+#                        watch per-token latency variance, not just the startup log, across a
+#                        few restarts on a real node before leaving this on.
 #   DRAFTER / SPEC       --drafter dmtp|dflash2|mtp / --spec N (verify window, upstream
 #                        default 8; 0 or 1 turns drafting off). Unset = pack default: the
 #                        DFlash 2 block drafter at spec 8. EXCEPTION: if you build the stq6
@@ -174,6 +186,7 @@ ARGS=("$M"
 [ -n "${MAX_RUNNING:-}" ] && ARGS+=(--max-running "$MAX_RUNNING")
 [ -n "${VRAM_RESERVE_MIB:-}" ] && ARGS+=(--vram-reserve-mib "$VRAM_RESERVE_MIB")
 [ -n "${EXPERT_CACHE:-}" ] && ARGS+=(--expert-cache "$EXPERT_CACHE")
+[ "${MMAP_EXPERTS:-0}" = "1" ] && ARGS+=(--mmap-experts)
 [ -n "${GPU_IDX:-}" ] && ARGS+=(--gpu "$GPU_IDX")
 
 # Sampling: the pack carries the checkpoint's generation_config.json as defaults
