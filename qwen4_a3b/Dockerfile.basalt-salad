@@ -1,136 +1,168 @@
 # syntax=docker/dockerfile:1
 # Qwen4-35B-A3B (basalt engine) for the SALAD track -- RTX 5070 Ti Laptop (12 GB VRAM,
 # ~24 GB node RAM, ~20 GB borrowable). Salad sibling of Dockerfile.basalt (Modal, RTX PRO
-# 6000 96 GB): same engine install path, same app.py (the Salad one verbatim -- it already
-# carries [SALAD_BROKEN_STREAM] + [RESUMABLE_STREAM] and nothing in it is engine-specific),
-# entrypoint re-tuned for the small card.
+# 6000 96 GB, NVFP4 -- untouched by this file, not part of the v4 STQ update below).
 #
 #   docker buildx build -f Dockerfile.basalt-salad \
-#     -t ghcr.io/wabinab/qwen4-35b:basalt-salad-stq12-v0.1 --push .
+#     -t ghcr.io/wabinab/qwen4-35b:basalt-salad-stq8-v4-v0.2 --push .
 #
-#   # escape hatch -- the 2.50 bpw pack (buys ~1 GB of pinned RAM and ~1 GB of image):
-#   docker buildx build -f Dockerfile.basalt-salad --build-arg PACK=stq8 \
-#     -t ghcr.io/wabinab/qwen4-35b:basalt-salad-stq8-v0.1 --push .
+#   # 16 GB card, when you can rent one (same build, bigger pack):
+#   docker buildx build -f Dockerfile.basalt-salad --build-arg PACK=stq16 \
+#     -t ghcr.io/wabinab/qwen4-35b:basalt-salad-stq16-v4-v0.2 --push .
 #
-# WHY THE STQ PACK (not the NVFP4 the Modal image bakes) -- two independent walls:
-#   1. Image size. Salad's limit is 35 GB COMPRESSED (docs.salad.com, SCE architectural
-#      overview: "Supported container image size: Up to 35 GB (compressed)"), checked at
-#      group creation. NVFP4 is 34,384,266,513 bytes raw and quantized weights barely gzip
-#      -> ~36 GB pull -> rejected. STQ-2.750bpw-12GB is 27,504,559,555 bytes raw -> ~29-30 GB
-#      pull (trellis-coded payload is near-entropy; the estimate assumes ~0-5% gzip savings)
-#      -> fits with ~5 GB of margin. MXFP8 (61.9 GB) was never a candidate.
+#   # escape hatch, smallest VRAM, needs --drafter mtp (see entrypoint header):
+#   docker buildx build -f Dockerfile.basalt-salad --build-arg PACK=stq6 \
+#     -t ghcr.io/wabinab/qwen4-35b:basalt-salad-stq6-v4-v0.2 --push .
+#
+# v3 -> v4 STQ CHANGE (florian862-art/Qwen4-35B-A3B-STQ-Basalt, "v4 lineup", Dec 31 2026):
+# sharper quality and smaller VRAM at the same bpw. The 2.750bpw-12GB tier this image used to
+# bake has NO v4 successor (it's "Legacy" in the v4 table, v3-only) -- the nearest v4 tiers are
+# 2.500bpw-8GB-v4 (11.84 GiB VRAM, vs the old 2.750bpw-12GB v3's 13.21 GiB -- actually smaller
+# despite the "8GB" name) and 3.000bpw-16GB-v4 (13.72 GiB, about the same footprint as before,
+# only worth it on an actual 16 GB card). Default here: stq8 (2.500bpw-8GB-v4).
+#
+# WHY SOURCE BUILD NOW (this is the one real cost of moving to v4): per the v4 README's own
+# compatibility note, ONLY 4.000bpw-24GB-v4 runs on a tagged release (v0.11.0+/v0.12.0+). The
+# 2.000/2.500/3.000/3.200 bpw tiers need latest jesdga95/basalt `main` built post-2026-12-30 --
+# bumping BASALT_VERSION to a tagged 0.12.0 archive does NOT make those packs load. So this
+# file no longer pulls a release archive; it compiles from source in a throwaway devel-CUDA
+# builder stage (nvcc + headers the runtime base doesn't carry) and copies the result into the
+# same -runtime- final stage as before, so the shipped image doesn't carry the build toolchain.
+# Cost: real build-time increase (compiling CUDA kernels, even scoped to one model), and a
+# floating git ref until you pin it -- see BASALT_REF below.
+#
+# WHY THE STQ PACK AT ALL (unchanged from before) -- two independent walls:
+#   1. Image size. Salad's limit is 35 GB COMPRESSED (docs.salad.com: "Supported container
+#      image size: Up to 35 GB (compressed)"). NVFP4 is 34.4 GB raw and barely gzips -> over
+#      the limit. The STQ packs below are 22-28 GiB raw -> fit with margin.
 #   2. Host RAM. The engine pins a host copy "sized up to the whole expert set"
-#      (docs/configuration/gpus.md, the qwen4exp copy) and refuses a machine whose RAM
-#      cannot hold it. NVFP4 routed experts ~ 17-18 GB pinned against ~20 GB borrowable on
-#      these nodes -- right at the wall. STQ 2.75 bpw experts ~ 10-13 GB -> fits with room
-#      for the page-locked checkpoint pool (lowered to 2048 MiB, see ENV).
-#   The trade is quality (2.75 bpw average vs NVFP4's ~4.5). Calibration: on THIS exact card
-#   the community board's top run used the 12 GB STQ pack at 359.1 tok/s decode, and the
-#   NVFP4 runs on it reached 272-330 (basaltllm.com/community, all same-preset).
-#
-# Engine install path: the OFFICIAL release archive (basalt-v0.11.0-linux-x64.tar.gz), uv
-# sync against the archive's own uv.lock -- identical to Dockerfile.basalt, no GPU needed at
-# build time. Linux x64, driver R580+ required (580.95.05 Linux minimum; 615.00-615.71.08
-# loops every reply endlessly). The entrypoint gates on the driver at boot, since Salad only
-# guarantees CUDA 12.8+ (R570) across the fleet and ~3% of nodes lag the latest drivers.
+#      (docs/configuration/gpus.md) and refuses a machine whose RAM can't hold it. NVFP4's
+#      routed experts (~17-18 GB pinned) sit right at the ~20 GB borrowable wall on these
+#      nodes; the STQ tiers below are comfortably smaller.
 
 ARG CUDA_TAG=13.4.3
+
+# ---- builder stage: compiles basalt from source. Needs nvcc + CUDA headers, which the
+# -runtime- base (used below, and by every other Dockerfile in this project) does not carry.
+# Thrown away after the copy at the bottom of the final stage -- the shipped image stays on
+# -runtime-, same as the archive-based Dockerfiles. ----
+FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
+
+# GCC 13+, CMake 3.24+, Ninja (docs/platforms.md build requirements) -- Ubuntu 24.04's apt
+# repo ships GCC 13 and CMake 3.28 by default, so no toolchain PPA is needed here (unlike
+# 22.04, which the docs call out as needing one).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build git \
+    python3 python3-venv python3-dev \
+    curl ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+# PIN THIS once you've confirmed a build against it actually serves the v4 pack correctly --
+# `main` is a moving target: a later `docker buildx build` of this exact file can silently
+# pick up a different commit. Must resolve to a commit at or after 2026-12-30 (the v4 README's
+# own cutoff for 2.000/2.500/3.000/3.200 bpw support); check `cat /opt/basalt/.basalt_commit`
+# in a built image against that date before you trust it, then hardcode the SHA here.
+ARG BASALT_REF=main
+RUN git clone https://github.com/jesdga95/basalt /opt/basalt-src \
+ && cd /opt/basalt-src \
+ && git fetch --depth 1 origin "$BASALT_REF" \
+ && git checkout FETCH_HEAD \
+ && git rev-parse HEAD > .basalt_commit
+
+# qwen4exp only (the v4 README's own quick-start invocation for this exact pack family):
+# skips compiling DeepSeek/Qwen3.8-27B/etc. entirely, which docs/building.md says is most of
+# a full build's time. x86-64 defaults to sm_120 (docs/arm64.md) -- covers this Blackwell
+# laptop card without an explicit -DCMAKE_CUDA_ARCHITECTURES override.
+RUN cd /opt/basalt-src \
+ && cmake --preset release -DBASALT_MODELS=qwen4exp \
+ && cmake --build --preset release \
+ && test -x build/bin/basalt
+
+# Server venv: the repo carries its own pyproject.toml + uv.lock at the root (the same files
+# the release archives ship), so this is the identical uv-sync path Dockerfile.basalt already
+# uses for the archive -- just run against the git checkout instead of an extracted tarball.
+RUN cd /opt/basalt-src \
+ && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
+    uv sync --frozen \
+ && python3 -m compileall -q -j 0 --invalidation-mode unchecked-hash serve tools .venv/lib \
+ && .venv/bin/python -c "import serve.doctor"
+
+# Assemble /opt/basalt in the shape entrypoint.basalt-salad.sh and the rest of this file
+# expect (bin/, serve/, tools/, data/, docs/, .venv/) -- matches the archive layout exactly,
+# so nothing downstream needs to know this came from a source build instead of a tarball.
+RUN mkdir -p /opt/basalt \
+ && cp -r /opt/basalt-src/build/bin /opt/basalt/bin \
+ && cp -r /opt/basalt-src/serve /opt/basalt-src/tools /opt/basalt-src/data /opt/basalt-src/docs /opt/basalt/ \
+ && cp -r /opt/basalt-src/.venv /opt/basalt/.venv \
+ && cp /opt/basalt-src/.basalt_commit /opt/basalt/.basalt_commit \
+ && /opt/basalt/bin/basalt --help > /dev/null
+
+# ---- final stage: identical base/shape to every other image in this project ----
 FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
 
 # The base already carries cuBLAS 13 (the one CUDA library the engine loads); FFmpeg shared
-# libs are loaded at run time for video input (images don't need them).
+# libs are loaded at run time for video input (images don't need them). No build tools here --
+# those stayed in the discarded builder stage.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-venv curl ca-certificates \
+    python3 curl ca-certificates \
     libavcodec60 libavformat60 libavutil58 libswscale7 \
  && rm -rf /var/lib/apt/lists/*
 
-# uv makes the server venv from the archive's uv.lock (docs/platforms.md install path).
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-
-ARG BASALT_VERSION=0.11.0
-# Pinned to the current release; bump by build-arg when a release notes it.
-RUN curl -fL --retry 5 --retry-delay 5 \
-      "https://github.com/jesdga95/basalt/releases/download/v${BASALT_VERSION}/basalt-v${BASALT_VERSION}-linux-x64.tar.gz" \
-      -o /tmp/basalt.tar.gz \
- && mkdir -p /opt && tar -xzf /tmp/basalt.tar.gz -C /opt && rm /tmp/basalt.tar.gz \
- && mv /opt/basalt-v${BASALT_VERSION}-linux-x64 /opt/basalt
-
-# The server venv at the archive's top directory -- bin/basalt serve uses it when it is
-# there. System python3 (3.12) only: the venv's scripts name the interpreter absolutely.
-RUN cd /opt/basalt \
- && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
-    uv sync --frozen \
- && python3 -m compileall -q -j 0 --invalidation-mode unchecked-hash \
-      /opt/basalt/serve /opt/basalt/tools /opt/basalt/.venv/lib \
- && .venv/bin/python -c "import serve.doctor" \
- && test -x /opt/basalt/bin/basalt \
- && /opt/basalt/bin/basalt --help > /dev/null
+COPY --from=builder /opt/basalt /opt/basalt
 
 # Baked pack (last big layer). PACK selects repo+file; entrypoint.basalt-salad.sh carries the
-# same table for the pack-less boot-download path:
-#   stq12 (default)  florian862-art/Qwen4-35B-A3B-STQ-Basalt  STQ 2.750 bpw, 12 GB class, 27.50 GB
-#   stq8             florian862-art/Qwen4-35B-A3B-STQ-Basalt  STQ 2.500 bpw,  8 GB class, 26.50 GB
-#   stq6             florian862-art/Qwen4-35B-A3B-STQ-Basalt  STQ 2.000 bpw, 6-8 GB class, 24.48 GB
-#   nvfp4            jesdga/Qwen4-35B-A3B-Basalt              NVFP4, 34.38 GB -- CANNOT be baked
-#                    (over the 35 GB compressed pull limit): for nvfp4 builds, comment this RUN
-#                    out and rely on the entrypoint's boot download -- and read the RAM warning
-#                    in the entrypoint (the pinned expert copy likely refuses ~20 GB anyway).
-ARG PACK=stq12
+# same table for the pack-less boot-download path. v4 lineup (florian862-art, Dec 31 2026):
+#   stq16 (new)  Qwen4-35B-A3B-STQ-3.000bpw-16GB-v4.basalt   13.72 GiB VRAM, 26.13 GiB file
+#   stq8  (default) Qwen4-35B-A3B-STQ-2.500bpw-8GB-v4.basalt  11.84 GiB VRAM, 24.26 GiB file
+#                (despite the "8GB" name this needs ~12 GB to be all-VRAM; on a true 8 GB
+#                card it still offloads some experts to RAM/CPU, same as before -- just less)
+#   stq6  Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB-v4.basalt         9.97 GiB VRAM, 22.38 GiB file
+#                (README recommends --drafter mtp at this tier for tight VRAM -- set DRAFTER
+#                in Salad's image_env if you build this variant)
+#   nvfp4        Qwen4-35B-A3B-NVFP4.basalt (jesdga) -- unchanged, cannot be baked (34.4 GB
+#                raw > the 35 GB compressed pull limit); relies on the entrypoint's boot
+#                download, and the pinned expert copy (~17-18 GB) likely refuses ~20 GB
+#                borrowable RAM anyway. Not part of the v4 update (no v4 in that repo).
+# The 2.750bpw-12GB tier this image used to bake has no v4 file at all (v3-only, "Legacy" in
+# the README's v4 table) -- that's why it's gone from this case statement.
+ARG PACK=stq8
 RUN set -eux; mkdir -p /models; \
     case "$PACK" in \
-      stq12) REPO=florian862-art/Qwen4-35B-A3B-STQ-Basalt; FILE=Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt;; \
-      stq8)  REPO=florian862-art/Qwen4-35B-A3B-STQ-Basalt; FILE=Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt;; \
-      stq6)  REPO=florian862-art/Qwen4-35B-A3B-STQ-Basalt; FILE=Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt;; \
-      nvfp4) REPO=jesdga/Qwen4-35B-A3B-Basalt;             FILE=Qwen4-35B-A3B-NVFP4.basalt;; \
-      *) echo "unknown PACK '$PACK' (stq12|stq8|stq6|nvfp4)"; exit 1;; \
+      stq16) REPO=florian862-art/Qwen4-35B-A3B-STQ-Basalt; FILE=Qwen4-35B-A3B-STQ-3.000bpw-16GB-v4.basalt; SIZE=28056838164;; \
+      stq8)  REPO=florian862-art/Qwen4-35B-A3B-STQ-Basalt; FILE=Qwen4-35B-A3B-STQ-2.500bpw-8GB-v4.basalt;  SIZE=26043572246;; \
+      stq6)  REPO=florian862-art/Qwen4-35B-A3B-STQ-Basalt; FILE=Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB-v4.basalt; SIZE=24030306325;; \
+      nvfp4) REPO=jesdga/Qwen4-35B-A3B-Basalt;             FILE=Qwen4-35B-A3B-NVFP4.basalt;                SIZE=;; \
+      *) echo "unknown PACK '$PACK' (stq16|stq8|stq6|nvfp4)"; exit 1;; \
     esac; \
-    curl -fL --retry 5 --retry-delay 5 -o "/models/$FILE" "https://huggingface.co/$REPO/resolve/main/$FILE"
+    curl -fL --retry 5 --retry-delay 5 -o "/models/$FILE" "https://huggingface.co/$REPO/resolve/main/$FILE"; \
+    [ -z "$SIZE" ] || [ "$(stat -c%s "/models/$FILE")" = "$SIZE" ] || { echo "size mismatch on $FILE"; exit 1; }
 
-# App deps (fastapi/uvicorn/openai/httpx/requests/cryptography/huggingface_hub +
-# claw-compactor), same list as the Modal basalt image -- in their own /venv so the engine's
-# pinned .venv stays exactly what uv.lock built.
+# App deps -- same list as the Modal basalt image and the old version of this file.
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
     fastapi uvicorn openai httpx requests cryptography huggingface_hub claw-compactor \
  && curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
  && curl -fL --retry 5 https://github.com/Wabinab/mlkem-generator/releases/download/v0.2.0/mlkem-generator -o /usr/local/bin/mlkem-generator \
  && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
 
-# Defaults re-tuned for the 12 GB card and ~20 GB borrowable node RAM. Every one is a
-# deploy-time knob (Salad image_env), nothing needs a rebuild -- the entrypoint documents
-# each and passes it through:
-#   PORT=8081              engine port app.py reads; the app itself listens on 8000 and that
-#                          is the port the Salad gateway must be pointed at (portal config)
-#   CTX=65536              int8 KV ~ 11.8 KB/token -> 0.77 GiB (the Modal 262144 = 3 GiB would
-#                          starve this card's expert cache; --fit-max-tokens clamps output)
-#   KV=int8                docs-recommended for this model (halves VRAM vs fp16)
-#   VISION=off             the encoder borrows expert-cache slots, and on this card those
-#                          slots ARE the decode speed; set dynamic per-deploy for images
-#   PLE_IO=direct          the 10.73 GiB n-gram table stays on disk (4 KiB row reads off the
-#                          node's NVMe); 'ram' needs ~12 GiB free host RAM ON TOP of the
-#                          pinned expert copy -- it does not fit in ~20 GB
-#   CONV_CACHE_MIB=0       parked conversations are a RAM luxury here (docs: below the RAM
-#                          reserve the engine parks none anyway)
-#   CHECKPOINT_POOL_MIB=2048   upstream default is 4096 MiB PAGE-LOCKED from start (20% of
-#                          the whole budget); docs' rule when lowering: keep room for at
-#                          least two checkpoints
-#   PROMPT_CACHE=2         checkpoint count matched to the pool (upstream default 6)
-#   VRAM_RESERVE_MIB=300   docs' small-card value (model default 544); also the pin for
-#                          Salad's display-attached cards, whose VRAM "moves between starts"
+# Defaults, unchanged from before -- the bpw/VRAM choice above doesn't change the KV/context
+# budget reasoning, so this block is deliberately left alone rather than re-tuned along with it:
+#   PORT=8081, CTX=65536, KV=int8, VISION=off, PLE_IO=direct, CONV_CACHE_MIB=0,
+#   CHECKPOINT_POOL_MIB=2048, PROMPT_CACHE=2, VRAM_RESERVE_MIB=300
+# See entrypoint.basalt-salad.sh for what each one does; none of that reasoning changed.
 ENV PATH=/venv/bin:/opt/basalt/bin:$PATH \
-    PORT=8081 ALIAS=qwen4-35b-a3b PACK=stq12 \
+    PORT=8081 ALIAS=qwen4-35b-a3b PACK=stq8 \
     CTX=65536 KV=int8 VISION=off PLE_IO=direct \
     CONV_CACHE_MIB=0 CHECKPOINT_POOL_MIB=2048 PROMPT_CACHE=2 \
     VRAM_RESERVE_MIB=300 \
     HOME=/data PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 
-# Writable HOME for the engine's per-model folder (~/.cache/basalt: engine log, and the
-# conversation disk tier if it is ever turned on). Container runs as root on Salad.
 RUN mkdir -p /data /models
 
 WORKDIR /app
 COPY app.py /app/app.py
 COPY entrypoint.basalt-salad.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
-# 8000 = the app (point the Salad gateway's listen port here); 8081 = the engine (internal).
 EXPOSE 8000 8081
 ENTRYPOINT ["/app/entrypoint.sh"]
