@@ -1,37 +1,28 @@
 # syntax=docker/dockerfile:1
-# Qwen4-35B-A3B (Basalt engine, official NVFP4 pack) for the MODAL FAST track
-# (qwen4_35b_basalt.py, RTX PRO 6000 Blackwell 96 GB). Independent project folder
-# -- not the Salad one, and parallel to the ninfer slow track (Dockerfile.ninfer):
-# basalt is Blackwell-only (sm_120), ninfer keeps Ada/Ampere (A10 24 GB, L40S 48 GB).
+# Qwen4-35B-A3B (Basalt engine) for the MODAL FAST track (qwen4_35b_basalt.py,
+# RTX PRO 6000 Blackwell 96 GB). PACKLESS image: the .basalt packs are NOT baked here any
+# more. They live in a modal.Volume, filled once by `modal run qwen4_35b_basalt.py::populate`,
+# and a container picks one by name (image_env PACK=NVFP4|STQ4). Swapping packs is a
+# deploy-time env change, not a rebuild. Independent project folder -- not the Salad one, and
+# parallel to the ninfer slow track (Dockerfile.ninfer): basalt is Blackwell-only (sm_120).
 #
-#   # NVFP4 baked (32.0 GiB pack; the docs' fast recipe):
-#   docker buildx build -f Dockerfile.basalt -t ghcr.io/wabinab/qwen4-35b:basalt-cuda-nvfp4-v0.1 --push .
-#
-#   # MXFP8 baked (57.6 GiB pack) for a quality-first fast deploy -- the docs' own note for
-#   # "a 96 GB card": closer to BF16 (KLD 0.0390 vs 0.0711) but slower than NVFP4:
-#   docker buildx build -f Dockerfile.basalt --build-arg PACK=MXFP8 \
-#     -t ghcr.io/wabinab/qwen4-35b:basalt-cuda-mxfp8-v0.1 --push .
-#
+#   docker buildx build -f Dockerfile.basalt -t ghcr.io/wabinab/qwen4-35b:basalt-cuda-packless-v0.2 --push .
+#   modal run qwen4_35b_basalt.py::populate        # once: NVFP4 + STQ 4.0 bpw v4 into the Volume (~62 GiB)
 #   modal deploy qwen4_35b_basalt.py
 #
-# Engine install path: the OFFICIAL release archive (basalt-v0.11.0-linux-x64.tar.gz:
-# bin/ serve/ tools/ data/ docs/ + pyproject.toml + uv.lock), exactly the tree
-# docs/platforms.md documents, with the server venv made by `uv sync` against the
-# archive's own uv.lock. This mirrors the repo Dockerfile's runtime stage (same CUDA
-# 13.4.3 runtime base, same FFmpeg libs, same /opt/basalt fixed path) without the
-# multi-hour sm_120 compile -- no GPU needed at build time either way.
+# Engine install path: the OFFICIAL release archive (basalt-v0.12.0-linux-x64.tar.gz:
+# bin/ serve/ tools/ data/ docs/ + pyproject.toml + uv.lock), with the server venv made by
+# `uv sync` against the archive's own uv.lock (docs/platforms.md). No GPU is needed at build
+# time. v0.12.0 is the newest tagged release: there is no newer pre-release archive, so a
+# pre-release engine would mean compiling main (multi-hour, sm_120). 0.12.0 over the 0.11.0
+# this image used before: `--mmap-experts` works (0.12.0 changelog); the STQ 4.000bpw v4 pack
+# runs on 0.11.0+ anyway (the lower v4 tiers need a post-0.12.0 build). Bump BASALT_VERSION
+# when the next archive is published.
 #
-# What the .basalt pack carries (so the ninfer plumbing is gone): weights, tokenizer,
-# chat protocol, the vision tower, the MTP drafter + draft vocab, RadixArk's DFlash 2
-# block drafter, and the per-layer n-gram table (IQ4_NL, 10.73 GiB). NO modal.Volume,
-# NO ::populate, NO boot download -- the ninfer script's volume/populate pair has no
-# basalt counterpart. PLE_IO=ram locks that table into host RAM (+~20% prefill); the
-# memory request in qwen4_35b_basalt.py budgets for it.
-#
-# The app (app.py) is engine-agnostic: it only needs PORT (engine port) and an engine
-# whose /v1/* speaks OpenAI (basalt does) -- copied verbatim from the ninfer build.
-# MODEL_NAME in app.py is 'qwen4-35b-a3b'; the entrypoint passes --alias to match
-# (the pack's own API name is 'Qwen4-35B-A3B', different case, so --alias is required).
+# Volume trade-off (why this is opt-in in the Modal script): Modal documents Volumes at
+# "up to 2.5 GB/s", so a 34 GB pack reads in >= ~14 s against the ~2-4 s the baked layer took
+# from the host's page cache. entrypoint.basalt.sh has PACK_PRECOPY=1 to pull the pack into
+# /dev/shm with parallel readers first; compare the "[server] loading model weights" line.
 
 ARG CUDA_TAG=13.4.3
 FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
@@ -46,9 +37,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # uv makes the server venv from the archive's uv.lock (docs/platforms.md install path).
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
-ARG BASALT_VERSION=0.11.0
-# Engine >= 0.7.0 reads the NVFP4 pack; >= 0.7.2 for MXFP8; --ple-io ram verified on
-# 0.7.0+. Pinned to the current release; bump by build-arg when a release notes it.
+ARG BASALT_VERSION=0.12.0
 RUN curl -fL --retry 5 --retry-delay 5 \
       "https://github.com/jesdga95/basalt/releases/download/v${BASALT_VERSION}/basalt-v${BASALT_VERSION}-linux-x64.tar.gz" \
       -o /tmp/basalt.tar.gz \
@@ -66,17 +55,10 @@ RUN cd /opt/basalt \
  && test -x /opt/basalt/bin/basalt \
  && /opt/basalt/bin/basalt --help > /dev/null
 
-# Baked pack (last big layer). PACK selects the artifact from jesdga/Qwen4-35B-A3B-Basalt:
-#   NVFP4 (default, 32.0 GiB) | MXFP8 (57.6 GiB). A bad PACK fails the build on the 404.
-ARG PACK=NVFP4
-RUN mkdir -p /models \
- && curl -fL --retry 5 --retry-delay 5 \
-      -o "/models/Qwen4-35B-A3B-${PACK}.basalt" \
-      "https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt/resolve/main/Qwen4-35B-A3B-${PACK}.basalt"
-
 # App deps (fastapi/uvicorn/openai/httpx/requests/cryptography/huggingface_hub +
 # claw-compactor), same list as the ninfer image -- in their own /venv so the engine's
-# pinned .venv stays exactly what uv.lock built.
+# pinned .venv stays exactly what uv.lock built. huggingface_hub is what ::populate uses
+# to fill the Volume.
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
     fastapi uvicorn openai httpx requests cryptography huggingface_hub claw-compactor \
  && curl -fL --retry 5 https://github.com/Wabinab/web-searcher-for-modal/releases/download/v0.3.0/web-searcher -o /usr/local/bin/web-searcher \
@@ -84,20 +66,25 @@ RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir \
  && chmod +x /usr/local/bin/web-searcher /usr/local/bin/mlkem-generator
 
 # PORT is the engine port app.py reads (the app itself listens on 8000).
-# CTX: engine default is 8192 -- always passed. int8 KV ≈ 11.8 KB/token, so 262144
-# tokens ≈ 3 GiB of KV on the 96 GB card (native window 1,048,576 ≈ 11.5 GiB, also fits).
-# VISION=dynamic: the docs' setting for this model ("basalt serve starts with vision
-# off" -- images need it; the encoder borrows expert-cache slots and frees them between
-# requests). PLE_IO=ram: lock the pack's 10.73 GiB n-gram table in host RAM (+~20%
-# prefill; needs ~12 GiB free host RAM -- the Modal memory request budgets for it).
-# CONV_CACHE_MIB: basalt's analog of the Salad CONV_CACHE knob -- park finished
-# conversations in RAM so a follow-up turn skips the re-prefill (0 = off).
+# MODELS_DIR: where qwen4_35b_basalt.py mounts the Volume. PACK: the pack a container loads
+# ('NVFP4' | 'STQ4' | an exact .basalt file name) -- the Modal script's image_env sets it per
+# deploy; this default only matters when the image runs outside Modal.
+# CTX: engine default is 8192 -- always passed. int8 KV ~ 11.8 KB/token, 262144 ~ 3 GiB.
+# VISION=dynamic: images need it (the encoder borrows expert-cache slots and frees them
+# between requests). CONV_CACHE_MIB: parked-conversation RAM cache, 0 = off.
+# PLE_IO=ram: the pack's 10.73 GiB n-gram table is locked into host RAM at start. There is
+# no VRAM option for it (--ple-io takes direct|ram only, on main too), and unset means the
+# engine default 'direct', which measured ~15k t/s prefill / ~400 t/s decode here against
+# ~38k / ~590 with ram -- so the entrypoint only leaves it out when you clear PLE_IO on purpose.
+# RAM with PLE_IO=ram on the NVFP4 pack: table 10.7 GiB + the auto-sized expert RAM copy
+# (11.8 GiB in the measured start) + 4 GiB checkpoint pool + app ~1.5 GiB ~ 28 GiB.
 ENV PATH=/venv/bin:/opt/basalt/bin:$PATH \
     PORT=8081 CTX=262144 KV=int8 VISION=dynamic PLE_IO=ram CONV_CACHE_MIB=0 \
+    MODELS_DIR=/models PACK=NVFP4 \
     HOME=/data PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 
-# Writable HOME for the engine's per-model folder (~/.cache/basalt: engine log, and the
-# conversation disk tier if it is ever turned on). Container runs as root on Modal.
+# Writable HOME for the engine's per-model folder (~/.cache/basalt: engine log). The empty
+# /models is the Volume mount point (Modal mounts over it). Container runs as root on Modal.
 RUN mkdir -p /data /models
 
 WORKDIR /app
