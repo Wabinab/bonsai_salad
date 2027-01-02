@@ -86,7 +86,11 @@ RUN git clone https://github.com/jesdga95/basalt /opt/basalt-src \
 RUN cd /opt/basalt-src \
  && cmake --preset release -DBASALT_MODELS=qwen4exp \
  && cmake --build --preset release \
- && test -x build/bin/basalt
+ && test -x bin/basalt   # the preset's CMAKE_RUNTIME_OUTPUT_DIRECTORY lands binaries in
+                          # <source>/bin, not <source>/build/bin -- object files stay in
+                          # build/, but bin/ mirrors the release archive's own top-level
+                          # layout. Confirmed from the "Linking CXX executable
+                          # /opt/basalt-src/bin/basalt" line in the build log, not guessed.
 
 # Server venv: the repo carries its own pyproject.toml + uv.lock at the root (the same files
 # the release archives ship), so this is the identical uv-sync path Dockerfile.basalt already
@@ -101,7 +105,7 @@ RUN cd /opt/basalt-src \
 # expect (bin/, serve/, tools/, data/, docs/, .venv/) -- matches the archive layout exactly,
 # so nothing downstream needs to know this came from a source build instead of a tarball.
 RUN mkdir -p /opt/basalt \
- && cp -r /opt/basalt-src/build/bin /opt/basalt/bin \
+ && cp -r /opt/basalt-src/bin /opt/basalt/bin \
  && cp -r /opt/basalt-src/serve /opt/basalt-src/tools /opt/basalt-src/data /opt/basalt-src/docs /opt/basalt/ \
  && cp -r /opt/basalt-src/.venv /opt/basalt/.venv \
  && cp /opt/basalt-src/.basalt_commit /opt/basalt/.basalt_commit \
